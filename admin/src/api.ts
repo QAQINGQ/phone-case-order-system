@@ -1,0 +1,187 @@
+import axios from 'axios';
+
+const TOKEN_KEY = 'collector_token';
+const BASE_KEY = 'collector_api_base';
+
+export function getApiBase(): string {
+  return localStorage.getItem(BASE_KEY) || '';
+}
+
+export function setApiBase(base: string) {
+  localStorage.setItem(BASE_KEY, base.replace(/\/$/, ''));
+}
+
+export function getToken(): string {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setToken(token: string) {
+  localStorage.setItem(TOKEN_KEY, token);
+}
+
+export function clearToken() {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+/** 把电商站点图片地址转成经过后端代理的地址，规避防盗链 */
+export function imgProxy(url?: string | null): string {
+  if (!url) return '';
+  const base = getApiBase();
+  return `${base}/api/image-proxy?url=${encodeURIComponent(url)}`;
+}
+
+export const http = axios.create({ timeout: 60_000 });
+
+http.interceptors.request.use((config) => {
+  const base = getApiBase();
+  if (base && config.url?.startsWith('/api')) {
+    config.baseURL = base;
+  }
+  const token = getToken();
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+http.interceptors.response.use(
+  (res) => res,
+  (err) => {
+    if (err?.response?.status === 401 && !location.hash.includes('/login')) {
+      clearToken();
+      location.hash = '#/login';
+    }
+    return Promise.reject(err);
+  },
+);
+
+export interface OrderRow {
+  _id: string;
+  source: string;
+  orderNo: string | null;
+  orderTime: string | null;
+  salesSite: string | null;
+  workflowStatus: string;
+  pusher: string | null;
+  isFirstOrder?: boolean;
+  encode?: string | null;
+  encodeStatus?: string;
+  norm: Record<string, any>;
+  items: any[];
+  raw: Record<string, any>;
+  contentHash: string;
+  collectMode: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastChangedAt?: string;
+  updateCount: number;
+}
+
+export interface FieldInfo {
+  key: string;
+  label?: string;
+  coverage: number;
+  sample: any;
+  kind?: 'norm' | 'raw';
+}
+
+export interface FieldsResp {
+  source: string;
+  sampledDocs: number;
+  defaultColumns: string[];
+  labels: Record<string, string>;
+  normFields: FieldInfo[];
+  rawFields: FieldInfo[];
+}
+
+export interface FacetResp {
+  status: { value: string; count: number }[];
+  country: { value: string; count: number }[];
+  carrier: { value: string; count: number }[];
+  shop: { value: string; count: number }[];
+  salesSite: { value: string; count: number }[];
+  workflowStatus: { value: string; count: number }[];
+}
+
+/** 主数据通用 CRUD 工厂 */
+function crudApi(base: string) {
+  return {
+    list: () => http.get(base).then((r) => r.data),
+    create: (body: any) => http.post(base, body).then((r) => r.data),
+    update: (id: string, body: any) => http.put(`${base}/${id}`, body).then((r) => r.data),
+    remove: (id: string) => http.delete(`${base}/${id}`).then((r) => r.data),
+  };
+}
+
+export const api = {
+  login: (username: string, password: string) =>
+    http.post('/api/auth/login', { username, password }).then((r) => r.data),
+
+  orders: (params: Record<string, any>) =>
+    http
+      .get<{ items: OrderRow[]; total: number; page: number; pageSize: number }>('/api/orders', {
+        params,
+      })
+      .then((r) => r.data),
+
+  fields: (source?: string) =>
+    http.get<FieldsResp>('/api/orders/fields', { params: { source } }).then((r) => r.data),
+
+  facets: (source?: string) =>
+    http.get<FacetResp>('/api/orders/facets', { params: { source } }).then((r) => r.data),
+
+  stats: () => http.get('/api/orders/stats').then((r) => r.data),
+
+  sources: () => http.get('/api/sources').then((r) => r.data),
+
+  saveSource: (key: string, body: any) =>
+    http.put(`/api/sources/${key}`, body).then((r) => r.data),
+
+  removeOrder: (id: string) => http.delete(`/api/orders/${id}`).then((r) => r.data),
+
+  clearSource: (source?: string) =>
+    http.delete('/api/orders/clear', { params: { source } }).then((r) => r.data),
+
+  reprocess: (source?: string) =>
+    http.post('/api/orders/reprocess', source ? { source } : {}).then((r) => r.data),
+
+  transition: (id: string, to: string) =>
+    http.post(`/api/orders/${id}/transition`, { to }).then((r) => r.data),
+
+  exportUrl: (source?: string) => {
+    const base = getApiBase();
+    const query = new URLSearchParams();
+    if (source) query.set('source', source);
+    return `${base}/api/orders/export?${query.toString()}`;
+  },
+
+  exportCsv: async (opts: {
+    source?: string;
+    status?: string;
+    country?: string;
+    mode?: 'order' | 'item';
+  } = {}) => {
+    const res = await http.get('/api/orders/export', {
+      params: {
+        source: opts.source,
+        status: opts.status,
+        country: opts.country,
+        mode: opts.mode,
+      },
+      responseType: 'blob',
+    });
+    const url = URL.createObjectURL(res.data);
+    const a = document.createElement('a');
+    const tag = [opts.source || 'all', opts.mode || 'order'].join('-');
+    a.href = url;
+    a.download = `orders-${tag}-${Date.now()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+
+  /** 主数据 CRUD（M0：销售站点 / 工厂 / 快递规则 / 编码规则） */
+  master: {
+    salesSites: crudApi('/api/sales-sites'),
+    factories: crudApi('/api/factories'),
+    courierRules: crudApi('/api/courier-rules'),
+    encodeRules: crudApi('/api/encode-rules'),
+  },
+};

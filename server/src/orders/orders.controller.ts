@@ -1,0 +1,79 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Header,
+  Param,
+  Post,
+  Query,
+  Res,
+} from '@nestjs/common';
+import type { Response } from 'express';
+import { OrdersService } from './orders.service';
+import { QueryDto, UploadDto } from './dto/upload.dto';
+
+@Controller('api/orders')
+export class OrdersController {
+  constructor(private readonly orders: OrdersService) {}
+
+  /** 插件上报采集数据（批量） */
+  @Post('upload')
+  upload(@Body() dto: UploadDto) {
+    return this.orders.upload(dto);
+  }
+
+  /** 分页查询 */
+  @Get()
+  list(@Query() query: QueryDto) {
+    return this.orders.list(query);
+  }
+
+  /** 字段探测：返回该源出现过的所有字段与样例值 */
+  @Get('fields')
+  fields(@Query('source') source?: string) {
+    return this.orders.fields(source);
+  }
+
+  /** 状态 / 国家 / 承运商 / 店铺 等枚举值，供后台下拉筛选 */
+  @Get('facets')
+  facets(@Query('source') source?: string) {
+    return this.orders.facets(source);
+  }
+
+  @Get('stats')
+  stats() {
+    return this.orders.stats();
+  }
+
+  @Get('export')
+  @Header('Content-Type', 'text/csv; charset=utf-8')
+  async export(@Query() query: QueryDto, @Res() res: Response) {
+    const csv = await this.orders.exportCsv(query);
+    const name = `orders-${query.source || 'all'}-${Date.now()}.csv`;
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    res.send(csv);
+  }
+
+  @Delete('clear')
+  clear(@Query('source') source?: string) {
+    return this.orders.clear(source);
+  }
+
+  /** 用当前 profile 重算历史数据的标准化字段/子单/内容哈希（改了画像后不用重新采集） */
+  @Post('reprocess')
+  reprocess(@Body('source') source?: string) {
+    return this.orders.reprocess(source);
+  }
+
+  /** 工作流状态流转（人工） */
+  @Post(':id/transition')
+  transition(@Param('id') id: string, @Body('to') to: string) {
+    return this.orders.transition(id, to);
+  }
+
+  @Delete(':id')
+  remove(@Param('id') id: string) {
+    return this.orders.remove(id);
+  }
+}
