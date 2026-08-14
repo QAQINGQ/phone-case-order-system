@@ -17,6 +17,12 @@ import {
   CourierRuleSchema,
   EncodeRule,
   EncodeRuleSchema,
+  Material,
+  MaterialSchema,
+  FactoryProductSpec,
+  FactoryProductSpecSchema,
+  ShippingTemplateRule,
+  ShippingTemplateRuleSchema,
 } from './master/master.schemas';
 import { OrdersController } from './orders/orders.controller';
 import { OrdersService } from './orders/orders.service';
@@ -26,10 +32,14 @@ import {
   FactoriesController,
   CourierRulesController,
   EncodeRulesController,
+  MaterialsController,
+  FactoryProductSpecsController,
+  ShippingTemplateRulesController,
 } from './master/master.controllers';
 import { AuthController } from './auth/auth.controller';
 import { AuthGuard } from './auth/auth.guard';
 import { ProxyModule } from './proxy/proxy.module';
+import { MasterDataImportController } from './master/master-import.controller';
 
 @Module({
   imports: [
@@ -46,6 +56,9 @@ import { ProxyModule } from './proxy/proxy.module';
       { name: Factory.name, schema: FactorySchema },
       { name: CourierRule.name, schema: CourierRuleSchema },
       { name: EncodeRule.name, schema: EncodeRuleSchema },
+      { name: Material.name, schema: MaterialSchema },
+      { name: FactoryProductSpec.name, schema: FactoryProductSpecSchema },
+      { name: ShippingTemplateRule.name, schema: ShippingTemplateRuleSchema },
     ]),
     ProxyModule,
   ],
@@ -57,6 +70,10 @@ import { ProxyModule } from './proxy/proxy.module';
     FactoriesController,
     CourierRulesController,
     EncodeRulesController,
+    MaterialsController,
+    FactoryProductSpecsController,
+    ShippingTemplateRulesController,
+    MasterDataImportController,
   ],
   providers: [
     OrdersService,

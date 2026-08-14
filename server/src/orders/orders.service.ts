@@ -3,6 +3,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage } from 'mongoose';
 import { Order, OrderDocument } from './schemas/order.schema';
 import { Source, SourceDocument } from '../sources/source.schema';
+import { ShippingTemplateRule, ShippingTemplateRuleDocument } from '../master/master.schemas';
 import { QueryDto, UploadDto } from './dto/upload.dto';
 import { getProfile, NORM_LABELS, PROFILES } from '../common/profiles';
 import {
@@ -62,7 +63,38 @@ export class OrdersService {
   constructor(
     @InjectModel(Order.name) private readonly orderModel: Model<OrderDocument>,
     @InjectModel(Source.name) private readonly sourceModel: Model<SourceDocument>,
+    @InjectModel(ShippingTemplateRule.name)
+    private readonly shippingRuleModel: Model<ShippingTemplateRuleDocument>,
   ) {}
+
+  private shippingTemplate(salesSite: string | null, source: string, norm: Record<string, any>, items: any[], rules: any[]) {
+    const comparable = (value: unknown) => String(value ?? '').trim().toLowerCase().replace(/站$/, '');
+    const equal = (left: unknown, right: unknown) => comparable(left) === comparable(right);
+    const country = norm.country;
+    const state = norm.province;
+    const channel = norm.channel;
+    const materialText = JSON.stringify({ norm, items }).toLowerCase();
+    const countryMatches = (rule: any) => [rule.countryCode, rule.countryName, ...(rule.countryAliases || [])].some((value) => equal(value, country));
+    const scopedRules = rules.filter((rule) => rule.matchType === 'sitePlatform' && equal(rule.site, salesSite) && (equal(rule.platform, source) || equal(rule.platform, channel)) && countryMatches(rule));
+    const matched =
+      scopedRules.find((rule) => (rule.applicableMaterials || []).some((value: string) => materialText.includes(String(value).toLowerCase()))) ||
+      scopedRules.find((rule) => !(rule.applicableMaterials || []).length) ||
+      rules.find((rule) => rule.matchType === 'site' && equal(rule.site, salesSite)) ||
+      rules.find((rule) => rule.matchType === 'platform' && (equal(rule.platform, source) || equal(rule.platform, channel))) ||
+      rules.find((rule) => rule.matchType === 'countryState' && countryMatches(rule) && (rule.states || []).some((value: string) => equal(value, state))) ||
+      rules.find((rule) => (rule.matchType === 'country' || !rule.matchType) && countryMatches(rule));
+    return matched ? {
+      shippingTemplateRuleId: String(matched._id),
+      shippingTemplateName: matched.templateName,
+      shippingWarehouse: matched.warehouse || null,
+      shippingTemplateMatchType: matched.matchType || 'country',
+    } : {
+      shippingTemplateRuleId: null,
+      shippingTemplateName: null,
+      shippingWarehouse: null,
+      shippingTemplateMatchType: null,
+    };
+  }
 
   async upload(dto: UploadDto): Promise<UploadResult> {
     const source = dto.source.trim();
@@ -86,6 +118,7 @@ export class OrdersService {
     if (!records.length) return result;
 
     const now = new Date();
+    const shippingRules = await this.shippingRuleModel.find({ enabled: { $ne: false } }).lean();
 
     // 同批次内先按 dedupKey 收敛，后出现的覆盖先出现的
     const staged = new Map<string, any>();
@@ -128,6 +161,7 @@ export class OrdersService {
         orderTime: item.orderTime,
         salesSite: item.salesSite,
         norm: item.norm,
+        ...this.shippingTemplate(item.salesSite, source, item.norm, item.items, shippingRules),
         items: item.items,
         pageUrl: dto.pageUrl || '',
         apiUrl: dto.apiUrl || '',
@@ -144,6 +178,7 @@ export class OrdersService {
             filter: { source, dedupKey: item.dedupKey },
             update: {
               $set: base,
+              $unset: { shippingTemplateCode: '' },
               $setOnInsert: {
                 firstSeenAt: now,
                 updateCount: 0,
@@ -159,7 +194,7 @@ export class OrdersService {
         ops.push({
           updateOne: {
             filter: { source, dedupKey: item.dedupKey },
-            update: { $set: { ...base, lastChangedAt: now }, $inc: { updateCount: 1 } },
+            update: { $set: { ...base, lastChangedAt: now }, $unset: { shippingTemplateCode: '' }, $inc: { updateCount: 1 } },
           },
         });
       } else {
@@ -168,7 +203,7 @@ export class OrdersService {
         ops.push({
           updateOne: {
             filter: { source, dedupKey: item.dedupKey },
-            update: { $set: { lastSeenAt: now } },
+            update: { $set: { lastSeenAt: now, ...this.shippingTemplate(item.salesSite, source, item.norm, item.items, shippingRules) }, $unset: { shippingTemplateCode: '' } },
           },
         });
       }
@@ -516,6 +551,7 @@ export class OrdersService {
   async reprocess(source?: string) {
     const filter = source ? { source } : {};
     const docs = await this.orderModel.find(filter).lean();
+    const shippingRules = await this.shippingRuleModel.find({ enabled: { $ne: false } }).lean();
     let changed = 0;
     const ops: any[] = [];
 
@@ -527,15 +563,17 @@ export class OrdersService {
         salesSiteRaw != null && String(salesSiteRaw).trim() !== ''
           ? String(salesSiteRaw).trim()
           : null;
+      const norm = buildNorm(doc.raw, profile?.normMap);
       const next = {
         orderNo,
         orderTime: pickOrderTime(doc.raw, profile),
         salesSite,
-        norm: buildNorm(doc.raw, profile?.normMap),
+        norm,
+        ...this.shippingTemplate(salesSite, doc.source, norm, buildItems(doc.raw, profile), shippingRules),
         items: buildItems(doc.raw, profile),
         contentHash: contentHashOf(doc.raw, profile),
       };
-      ops.push({ updateOne: { filter: { _id: doc._id }, update: { $set: next } } });
+      ops.push({ updateOne: { filter: { _id: doc._id }, update: { $set: next, $unset: { shippingTemplateCode: '' } } } });
       changed++;
     }
 

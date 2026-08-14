@@ -1,6 +1,20 @@
-import { Body, Controller, Delete, Get, Param, Post, Put } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Delete,
+  Get,
+  NotFoundException,
+  Param,
+  Post,
+  Put,
+  Query,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
+import { pinyin } from 'pinyin-pro';
+import * as XLSX from 'xlsx-js-style';
 import {
   SalesSite,
   SalesSiteDocument,
@@ -10,33 +24,119 @@ import {
   CourierRuleDocument,
   EncodeRule,
   EncodeRuleDocument,
+  Material,
+  MaterialDocument,
+  FactoryProductSpec,
+  FactoryProductSpecDocument,
+  ShippingTemplateRule,
+  ShippingTemplateRuleDocument,
 } from './master.schemas';
 import { CrudService } from './generic.service';
 
+function normalizeList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map((v) => String(v).trim()).filter(Boolean))];
+}
+
+function materialInitials(name: string): string {
+  return pinyin(name, { pattern: 'first', toneType: 'none', type: 'array' })
+    .join('')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase();
+}
+
+function importedEnabled(value: unknown): boolean {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return !['否', '停用', 'false', '0', 'no'].includes(normalized);
+}
+
+function normalizedTemplateName(value: unknown): string {
+  return String(value || '').trim().toLowerCase().replace(/[\s\-_—–·.,，。/\\()（）\[\]【】]+/g, '');
+}
+
+function editDistance(left: string, right: string): number {
+  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    let diagonal = previous[0];
+    previous[0] = i;
+    for (let j = 1; j <= right.length; j += 1) {
+      const above = previous[j];
+      previous[j] = left[i - 1] === right[j - 1]
+        ? diagonal
+        : Math.min(diagonal, above, previous[j - 1]) + 1;
+      diagonal = above;
+    }
+  }
+  return previous[right.length];
+}
+
+function nameSimilarity(left: unknown, right: unknown): number {
+  const a = normalizedTemplateName(left);
+  const b = normalizedTemplateName(right);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const lengthRatio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+  if ((a.includes(b) || b.includes(a)) && lengthRatio >= 0.75) return 0.9 + lengthRatio * 0.1;
+  return 1 - editDistance(a, b) / Math.max(a.length, b.length);
+}
+
 @Controller('api/sales-sites')
 export class SalesSitesController {
-  private readonly crud: CrudService<SalesSite>;
-  constructor(@InjectModel(SalesSite.name) model: Model<SalesSiteDocument>) {
-    this.crud = new CrudService(model);
+  constructor(
+    @InjectModel(SalesSite.name) private readonly model: Model<SalesSiteDocument>,
+    @InjectModel(Factory.name) private readonly factoryModel: Model<FactoryDocument>,
+  ) {}
+
+  @Get()
+  list() {
+    return this.model.find().populate('factoryId', 'code name').sort({ createdAt: -1 }).lean();
   }
-  @Get() list() {
-    return this.crud.list();
+
+  @Post()
+  async create(@Body() body: any) {
+    const factoryId = await this.resolveFactory(body);
+    const name = String(body.name || '').trim();
+    if (!name) throw new BadRequestException('站点名称不能为空');
+    const base = materialInitials(name) || 'SITE';
+    let code = base;
+    let suffix = 2;
+    while (await this.model.exists({ code })) code = `${base}${suffix++}`;
+    return this.model.create({ ...body, name, code, source: body.source || 'business', factoryId });
   }
-  @Post() create(@Body() body: any) {
-    return this.crud.create(body);
+
+  @Put(':id')
+  async update(@Param('id') id: string, @Body() body: any) {
+    const factoryId = await this.resolveFactory(body);
+    return this.model.findByIdAndUpdate(id, { ...body, factoryId }, { new: true }).lean();
   }
-  @Put(':id') update(@Param('id') id: string, @Body() body: any) {
-    return this.crud.update(id, body);
+
+  @Delete(':id')
+  remove(@Param('id') id: string) {
+    return this.model.findByIdAndDelete(id).lean();
   }
-  @Delete(':id') remove(@Param('id') id: string) {
-    return this.crud.remove(id);
+
+  private async resolveFactory(body: any): Promise<Types.ObjectId> {
+    const code = String(body.factoryCode || '').trim().toUpperCase();
+    const name = String(body.factoryName || '').trim();
+    if (!code || !name) throw new BadRequestException('工厂编码和工厂名称不能为空');
+    const factory = await this.factoryModel.findOneAndUpdate(
+      { code },
+      { $set: { name }, $setOnInsert: { contact: '', remark: '' } },
+      { new: true, upsert: true },
+    );
+    return factory._id;
   }
 }
 
 @Controller('api/factories')
 export class FactoriesController {
   private readonly crud: CrudService<Factory>;
-  constructor(@InjectModel(Factory.name) model: Model<FactoryDocument>) {
+  constructor(
+    @InjectModel(Factory.name) model: Model<FactoryDocument>,
+    @InjectModel(SalesSite.name) private readonly siteModel: Model<SalesSiteDocument>,
+    @InjectModel(FactoryProductSpec.name)
+    private readonly specModel: Model<FactoryProductSpecDocument>,
+  ) {
     this.crud = new CrudService(model);
   }
   @Get() list() {
@@ -47,30 +147,347 @@ export class FactoriesController {
   }
   @Put(':id') update(@Param('id') id: string, @Body() body: any) {
     return this.crud.update(id, body);
+  }
+  @Delete(':id') async remove(@Param('id') id: string) {
+    const [siteRefs, specRefs] = await Promise.all([
+      this.siteModel.countDocuments({ factoryId: id }),
+      this.specModel.countDocuments({ factoryId: id }),
+    ]);
+    if (siteRefs || specRefs) {
+      throw new ConflictException(`该工厂已被 ${siteRefs} 个站点、${specRefs} 条产品规格引用，不能删除`);
+    }
+    return this.crud.remove(id);
+  }
+}
+
+@Controller('api/materials')
+export class MaterialsController {
+  constructor(
+    @InjectModel(Material.name) private readonly model: Model<MaterialDocument>,
+    @InjectModel(FactoryProductSpec.name)
+    private readonly specModel: Model<FactoryProductSpecDocument>,
+  ) {}
+
+  @Get()
+  async list() {
+    const rows = await this.model.find().sort({ name: 1 }).lean();
+    const counts = await this.specModel.aggregate([
+      { $group: { _id: '$materialId', count: { $sum: 1 } } },
+    ]);
+    const countMap = new Map(counts.map((x) => [String(x._id), x.count]));
+    return rows.map((row) => ({ ...row, referenceCount: countMap.get(String(row._id)) || 0 }));
+  }
+
+  @Get('code-preview')
+  preview(@Query('name') name = '') {
+    return { code: materialInitials(name.trim()) };
+  }
+
+  @Post('import')
+  async importExcel(@Body() body: any) {
+    const fileName = String(body.fileName || '').trim();
+    const base64 = String(body.base64 || '');
+    if (!/\.xlsx?$/i.test(fileName)) throw new BadRequestException('只支持 .xlsx 或 .xls 文件');
+    if (!base64) throw new BadRequestException('导入文件不能为空');
+    if (Buffer.byteLength(base64, 'base64') > 30 * 1024 * 1024) {
+      throw new BadRequestException('导入文件不能超过 30MB');
+    }
+
+    let workbook: XLSX.WorkBook;
+    try {
+      workbook = XLSX.read(Buffer.from(base64, 'base64'), { type: 'buffer' });
+    } catch {
+      throw new BadRequestException('Excel 文件无法读取，请确认文件未损坏');
+    }
+    const sheet = workbook.Sheets['材质编码'];
+    if (!sheet) throw new BadRequestException('未找到“材质编码”工作表，请使用下载的模板导入');
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+    const headers = rows.length ? Object.keys(rows[0]) : [];
+    if (!headers.includes('材质名称') || !headers.includes('材质编码')) {
+      throw new BadRequestException('“材质编码”工作表必须包含“材质名称”和“材质编码”字段');
+    }
+
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    const conflicts: string[] = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      const excelRow = index + 2;
+      const name = String(row['材质名称'] || '').trim();
+      const code = String(row['材质编码'] || materialInitials(name)).trim().toUpperCase();
+      const remark = String(row['备注'] || '').trim();
+      const enabled = importedEnabled(row['状态']);
+      if (!name) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：材质名称为空，已跳过`);
+        continue;
+      }
+      if (!code || !/^[A-Z0-9]+$/.test(code)) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：材质编码只能包含字母或数字，已跳过`);
+        continue;
+      }
+
+      const [byName, byCode] = await Promise.all([
+        this.model.findOne({ name }),
+        this.model.findOne({ code }),
+      ]);
+      if (byName && byCode && String(byName._id) !== String(byCode._id)) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：名称“${name}”和编码“${code}”分别属于不同材质，请先核对`);
+        continue;
+      }
+      const existing = byName || byCode;
+      if (!existing) {
+        await this.model.create({ name, code, enabled, remark, aliases: [], codeAliases: [] });
+        created += 1;
+        continue;
+      }
+
+      const aliases = normalizeList(existing.aliases);
+      const codeAliases = normalizeList(existing.codeAliases).map((x) => x.toUpperCase());
+      if (existing.name !== name && !aliases.includes(existing.name)) aliases.push(existing.name);
+      if (existing.code !== code && !codeAliases.includes(existing.code)) codeAliases.push(existing.code);
+      existing.set({ name, code, enabled, remark, aliases, codeAliases });
+      await existing.save();
+      updated += 1;
+    }
+    return { ok: true, fileName, created, updated, skipped, conflicts };
+  }
+
+  @Post()
+  async create(@Body() body: any) {
+    const name = String(body.name || '').trim();
+    if (!name) throw new BadRequestException('材质名称不能为空');
+    const code = String(body.code || materialInitials(name)).trim().toUpperCase();
+    if (!code) throw new BadRequestException('无法自动生成材质编码，请手工填写');
+    if (await this.model.exists({ $or: [{ code }, { name }] })) {
+      throw new ConflictException('材质编码或名称已存在，请使用已有材质或修改编码');
+    }
+    return this.model.create({
+      ...body,
+      name,
+      code,
+      aliases: normalizeList(body.aliases),
+      codeAliases: normalizeList(body.codeAliases).map((x) => x.toUpperCase()),
+    });
+  }
+
+  @Put(':id')
+  async update(@Param('id') id: string, @Body() body: any) {
+    const current = await this.model.findById(id);
+    if (!current) throw new NotFoundException('材质不存在');
+    const name = String(body.name || '').trim();
+    const code = String(body.code || '').trim().toUpperCase();
+    if (!name || !code) throw new BadRequestException('材质名称和编码不能为空');
+    if (await this.model.exists({ _id: { $ne: id }, $or: [{ code }, { name }] })) {
+      throw new ConflictException('材质编码或名称已存在');
+    }
+    const aliases = normalizeList(body.aliases ?? current.aliases);
+    const codeAliases = normalizeList(body.codeAliases ?? current.codeAliases).map((x) => x.toUpperCase());
+    if (current.name !== name && !aliases.includes(current.name)) aliases.push(current.name);
+    if (current.code !== code && !codeAliases.includes(current.code)) codeAliases.push(current.code);
+    return this.model
+      .findByIdAndUpdate(id, { ...body, name, code, aliases, codeAliases }, { new: true })
+      .lean();
+  }
+
+  @Delete(':id')
+  async remove(@Param('id') id: string) {
+    const refs = await this.specModel.countDocuments({ materialId: id });
+    if (refs) throw new ConflictException(`该材质已被 ${refs} 条工厂产品规格引用，不能删除，请改为停用`);
+    return this.model.findByIdAndDelete(id).lean();
+  }
+}
+
+@Controller('api/factory-product-specs')
+export class FactoryProductSpecsController {
+  constructor(
+    @InjectModel(FactoryProductSpec.name)
+    private readonly model: Model<FactoryProductSpecDocument>,
+    @InjectModel(Factory.name) private readonly factoryModel: Model<FactoryDocument>,
+    @InjectModel(Material.name) private readonly materialModel: Model<MaterialDocument>,
+  ) {}
+
+  @Get()
+  list() {
+    return this.model
+      .find()
+      .populate('factoryId', 'code name')
+      .populate('materialId', 'code name enabled')
+      .sort({ createdAt: -1 })
+      .lean();
+  }
+
+  private async validate(body: any, excludeId?: string) {
+    if (!Types.ObjectId.isValid(body.factoryId) || !Types.ObjectId.isValid(body.materialId)) {
+      throw new BadRequestException('请选择有效的工厂和材质');
+    }
+    const [factory, material] = await Promise.all([
+      this.factoryModel.findById(body.factoryId).lean(),
+      this.materialModel.findById(body.materialId).lean(),
+    ]);
+    if (!factory) throw new BadRequestException('工厂不存在');
+    if (!material) throw new BadRequestException('材质不存在');
+    const model = String(body.model || '').trim();
+    const color = String(body.color || '').trim().replace(/\[\d+\]$/, '');
+    if (!model || !color) throw new BadRequestException('机型和颜色不能为空');
+    const filter: any = { factoryId: body.factoryId, materialId: body.materialId, model, color };
+    if (excludeId) filter._id = { $ne: excludeId };
+    if (await this.model.exists(filter)) {
+      throw new ConflictException('相同的工厂、材质、机型、颜色组合已存在');
+    }
+    return { ...body, model, color };
+  }
+
+  @Post()
+  async create(@Body() body: any) {
+    return this.model.create(await this.validate(body));
+  }
+
+  @Put(':id')
+  async update(@Param('id') id: string, @Body() body: any) {
+    return this.model.findByIdAndUpdate(id, await this.validate(body, id), { new: true }).lean();
+  }
+
+  @Delete(':id')
+  remove(@Param('id') id: string) {
+    return this.model.findByIdAndDelete(id).lean();
+  }
+}
+
+@Controller('api/shipping-template-rules')
+export class ShippingTemplateRulesController {
+  private readonly crud: CrudService<ShippingTemplateRule>;
+  private readonly indexReady: Promise<void>;
+  constructor(@InjectModel(ShippingTemplateRule.name) private readonly model: Model<ShippingTemplateRuleDocument>) {
+    this.crud = new CrudService(model);
+    this.indexReady = this.removeLegacyCountryUniqueIndex();
+  }
+
+  private async removeLegacyCountryUniqueIndex() {
+    try {
+      const indexes = await this.model.collection.indexes();
+      const legacy = indexes.find((index: any) => index.unique && index.key?.countryCode === 1 && Object.keys(index.key).length === 1);
+      if (legacy?.name) await this.model.collection.dropIndex(legacy.name);
+    } catch (error: any) {
+      // 新环境首次启动时集合可能尚未创建，此时不存在需要迁移的旧索引。
+      if (error?.code !== 26 && error?.codeName !== 'NamespaceNotFound') throw error;
+    }
+  }
+
+  private normalize(body: any) {
+    const matchType = 'sitePlatform';
+    const site = String(body.site || '').trim();
+    const platform = String(body.platform || '').trim();
+    const addressMatchType = 'country';
+    const countryCode = String(body.countryCode || '').trim().toUpperCase();
+    const countryName = String(body.countryName || '').trim();
+    const warehouse = String(body.warehouse || '').trim();
+    const applicableMaterials = normalizeList(body.applicableMaterials);
+    const templateName = String(body.templateName || '').trim();
+    if (!site) throw new BadRequestException('站点不能为空');
+    if (!platform) throw new BadRequestException('平台不能为空');
+    if (!countryName) throw new BadRequestException('到货国家不能为空');
+    if (!warehouse) throw new BadRequestException('仓库不能为空');
+    if (!templateName) throw new BadRequestException('面单模板名称不能为空');
+    return {
+      ...body,
+      matchType,
+      addressMatchType,
+      regionName: '',
+      warehouse,
+      applicableMaterials,
+      site,
+      platform,
+      countryCode,
+      countryName,
+      countryAliases: normalizeList(body.countryAliases),
+      states: [],
+      templateName,
+    };
+  }
+
+  private async similarNames(name: string, excludeId?: string) {
+    const filter: any = {};
+    if (excludeId && Types.ObjectId.isValid(excludeId)) filter._id = { $ne: excludeId };
+    const rows = await this.model.find(filter, { templateName: 1, matchType: 1, site: 1, platform: 1, countryCode: 1 }).lean();
+    return rows
+      .map((row: any) => ({ ...row, similarity: nameSimilarity(name, row.templateName) }))
+      .filter((row: any) => row.similarity >= 0.86)
+      .sort((a: any, b: any) => b.similarity - a.similarity)
+      .slice(0, 5);
+  }
+
+  private async assertTemplateNameUnique(name: string, excludeId?: string) {
+    const similar = (await this.similarNames(name, excludeId))
+      .filter((item: any) => String(item.templateName).trim().toLowerCase() !== name.trim().toLowerCase());
+    if (similar.length) {
+      throw new ConflictException(`面单名称与已有“${similar.map((item: any) => item.templateName).join('、')}”过于相似，请使用已有名称或调整后再保存`);
+    }
+  }
+
+  private async assertNotDuplicate(rule: any, excludeId?: string) {
+    const filter: any = { matchType: rule.matchType };
+    if (excludeId) filter._id = { $ne: excludeId };
+    filter.site = rule.site;
+    filter.platform = rule.platform;
+    filter.countryName = rule.countryName;
+    if (rule.applicableMaterials.length) {
+      filter.applicableMaterials = { $in: rule.applicableMaterials };
+    } else {
+      filter.$or = [{ applicableMaterials: { $size: 0 } }, { applicableMaterials: { $exists: false } }];
+    }
+    if (await this.model.exists(filter)) {
+      const label = rule.applicableMaterials.length
+        ? `站点“${rule.site}”/平台“${rule.platform}”/国家“${rule.countryName}”中相同或重叠的材质例外规则`
+        : `站点“${rule.site}”/平台“${rule.platform}”/国家“${rule.countryName}”的默认规则`;
+      throw new ConflictException(`${label}已配置面单模板，请编辑已有规则`);
+    }
+  }
+
+  @Get() async list() {
+    await this.indexReady;
+    const rows = await this.model.find().lean();
+    const order: Record<string, number> = { sitePlatform: 1, site: 2, platform: 3, countryState: 4, country: 5 };
+    return rows.sort((a: any, b: any) => (order[a.matchType || 'country'] - order[b.matchType || 'country']) || String(a.site || a.platform || a.countryCode).localeCompare(String(b.site || b.platform || b.countryCode)));
+  }
+  @Get('name-similarity') async nameSimilarity(@Query('name') name = '', @Query('excludeId') excludeId?: string) {
+    const value = String(name).trim();
+    const matches = value ? await this.similarNames(value, excludeId) : [];
+    return { matches: matches.filter((item: any) => String(item.templateName).trim().toLowerCase() !== value.toLowerCase()) };
+  }
+  @Post() async create(@Body() body: any) {
+    await this.indexReady;
+    const rule = this.normalize(body);
+    await this.assertTemplateNameUnique(rule.templateName);
+    await this.assertNotDuplicate(rule);
+    return this.crud.create(rule);
+  }
+  @Put(':id') async update(@Param('id') id: string, @Body() body: any) {
+    await this.indexReady;
+    const rule = this.normalize(body);
+    await this.assertTemplateNameUnique(rule.templateName, id);
+    await this.assertNotDuplicate(rule, id);
+    return this.crud.update(id, rule);
   }
   @Delete(':id') remove(@Param('id') id: string) {
     return this.crud.remove(id);
   }
 }
 
+// 保留旧接口，兼容已经存在的配置和调用。
 @Controller('api/courier-rules')
 export class CourierRulesController {
   private readonly crud: CrudService<CourierRule>;
   constructor(@InjectModel(CourierRule.name) model: Model<CourierRuleDocument>) {
     this.crud = new CrudService(model);
   }
-  @Get() list() {
-    return this.crud.list();
-  }
-  @Post() create(@Body() body: any) {
-    return this.crud.create(body);
-  }
-  @Put(':id') update(@Param('id') id: string, @Body() body: any) {
-    return this.crud.update(id, body);
-  }
-  @Delete(':id') remove(@Param('id') id: string) {
-    return this.crud.remove(id);
-  }
+  @Get() list() { return this.crud.list(); }
+  @Post() create(@Body() body: any) { return this.crud.create(body); }
+  @Put(':id') update(@Param('id') id: string, @Body() body: any) { return this.crud.update(id, body); }
+  @Delete(':id') remove(@Param('id') id: string) { return this.crud.remove(id); }
 }
 
 @Controller('api/encode-rules')
@@ -79,16 +496,8 @@ export class EncodeRulesController {
   constructor(@InjectModel(EncodeRule.name) model: Model<EncodeRuleDocument>) {
     this.crud = new CrudService(model);
   }
-  @Get() list() {
-    return this.crud.list();
-  }
-  @Post() create(@Body() body: any) {
-    return this.crud.create(body);
-  }
-  @Put(':id') update(@Param('id') id: string, @Body() body: any) {
-    return this.crud.update(id, body);
-  }
-  @Delete(':id') remove(@Param('id') id: string) {
-    return this.crud.remove(id);
-  }
+  @Get() list() { return this.crud.list(); }
+  @Post() create(@Body() body: any) { return this.crud.create(body); }
+  @Put(':id') update(@Param('id') id: string, @Body() body: any) { return this.crud.update(id, body); }
+  @Delete(':id') remove(@Param('id') id: string) { return this.crud.remove(id); }
 }

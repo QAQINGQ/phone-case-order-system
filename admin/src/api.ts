@@ -181,6 +181,35 @@ export const api = {
   master: {
     salesSites: crudApi('/api/sales-sites'),
     factories: crudApi('/api/factories'),
+    materials: crudApi('/api/materials'),
+    factoryProductSpecs: crudApi('/api/factory-product-specs'),
+    shippingTemplateRules: crudApi('/api/shipping-template-rules'),
+    shippingTemplateNameSimilarity: (name: string, excludeId?: string) =>
+      http.get('/api/shipping-template-rules/name-similarity', { params: { name, excludeId } }).then((r) => r.data),
+    materialCodePreview: (name: string) =>
+      http.get('/api/materials/code-preview', { params: { name } }).then((r) => r.data),
+    importMaterials: (fileName: string, base64: string) =>
+      http.post('/api/materials/import', { fileName, base64 }, { timeout: 10 * 60_000 }).then((r) => r.data),
+    downloadMaterialImportTemplate: async () => {
+      const anchor = document.createElement('a');
+      const base = import.meta.env.BASE_URL || '/';
+      anchor.href = `${base}material-code-import-template.xlsx`;
+      anchor.download = '材质编码导入模板.xlsx';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    },
+    importExcel: (fileName: string, base64: string) =>
+      http.post('/api/master-data/import', { fileName, base64 }, { timeout: 10 * 60_000 }).then((r) => r.data),
+    downloadImportTemplate: async () => {
+      const anchor = document.createElement('a');
+      const base = import.meta.env.BASE_URL || '/';
+      anchor.href = `${base}site-factory-import-template.xlsx`;
+      anchor.download = '站点工厂关系导入模板.xlsx';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    },
     courierRules: crudApi('/api/courier-rules'),
     encodeRules: crudApi('/api/encode-rules'),
   },

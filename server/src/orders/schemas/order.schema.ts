@@ -77,6 +77,19 @@ export class Order {
   @Prop({ default: null, index: true })
   courierId: string | null;
 
+  /** 根据平台、国家及州/省规则匹配出的面单模板 */
+  @Prop({ default: null, index: true })
+  shippingTemplateRuleId: string | null;
+
+  @Prop({ default: null })
+  shippingTemplateName: string | null;
+
+  @Prop({ default: null })
+  shippingWarehouse: string | null;
+
+  @Prop({ default: null })
+  shippingTemplateMatchType: string | null;
+
   /** 编码回传时间 */
   @Prop({ type: Date, default: null })
   pushbackAt: Date | null;
@@ -120,4 +133,5 @@ OrderSchema.index({ workflowStatus: 1 });
 OrderSchema.index({ pusher: 1 });
 OrderSchema.index({ factoryId: 1 });
 OrderSchema.index({ courierId: 1 });
+OrderSchema.index({ shippingTemplateRuleId: 1 });
 OrderSchema.index({ encode: 1 });

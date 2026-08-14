@@ -1,9 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Alert,
+  AutoComplete,
   Button,
+  Card,
   Form,
+  type FormInstance,
   Input,
-  InputNumber,
   Modal,
   Popconfirm,
   Select,
@@ -13,70 +16,94 @@ import {
   Tabs,
   Tag,
   Typography,
+  Upload,
   message,
 } from 'antd';
-import { PlusOutlined } from '@ant-design/icons';
+import { DownloadOutlined, FileExcelOutlined, PlusOutlined, UploadOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { api } from '../api';
 
-const SITE_META: Record<string, { label: string; color: string }> = {
-  obrase: { label: '多鸿', color: 'red' },
-  hosonshop: { label: '汉森', color: 'cyan' },
+type CrudApi = {
+  list: () => Promise<any[]>;
+  create: (body: any) => Promise<any>;
+  update: (id: string, body: any) => Promise<any>;
+  remove: (id: string) => Promise<any>;
 };
 
-/* 通用 CRUD 外壳：列表 + 新增/编辑弹窗 + 删除 */
+function errorText(error: any): string {
+  const value = error?.response?.data?.message;
+  return Array.isArray(value) ? value.join('；') : value || error?.message || '操作失败';
+}
+
 function CrudShell(props: {
-  api: { list: () => Promise<any>; create: (b: any) => Promise<any>; update: (id: string, b: any) => Promise<any>; remove: (id: string) => Promise<any> };
+  api: CrudApi;
   columns: ColumnsType<any>;
-  renderForm: () => React.ReactNode;
+  renderForm: (form: FormInstance) => React.ReactNode;
   emptyForm: () => Record<string, any>;
+  mapEditing?: (row: any) => Record<string, any>;
+  addText?: string;
+  extraActions?: React.ReactNode;
+  modalWidth?: number;
+  onChanged?: () => void;
 }) {
-  const { api: crud, columns, renderForm, emptyForm } = props;
+  const { api: crud, columns, renderForm, emptyForm, mapEditing, addText, extraActions, modalWidth, onChanged } = props;
   const [list, setList] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [form] = Form.useForm();
 
   const load = () => {
     setLoading(true);
-    crud
-      .list()
-      .then(setList)
-      .finally(() => setLoading(false));
+    crud.list().then(setList).catch((e) => message.error(errorText(e))).finally(() => setLoading(false));
   };
   useEffect(load, []);
 
   const openCreate = () => {
     setEditing(null);
+    form.resetFields();
     form.setFieldsValue(emptyForm());
     setOpen(true);
   };
   const openEdit = (row: any) => {
     setEditing(row);
-    form.setFieldsValue(row);
+    form.resetFields();
+    form.setFieldsValue(mapEditing ? mapEditing(row) : row);
     setOpen(true);
   };
   const save = async () => {
-    const v = await form.validateFields();
-    if (editing) await crud.update(editing._id, v);
-    else await crud.create(v);
-    message.success('已保存');
-    setOpen(false);
-    load();
+    try {
+      const values = await form.validateFields();
+      setSaving(true);
+      if (editing) await crud.update(editing._id, values);
+      else await crud.create(values);
+      message.success('已保存');
+      setOpen(false);
+      load();
+      onChanged?.();
+    } catch (e: any) {
+      if (!e?.errorFields) message.error(errorText(e));
+    } finally {
+      setSaving(false);
+    }
   };
-  const del = async (id: string) => {
-    await crud.remove(id);
-    message.success('已删除');
-    load();
+  const remove = async (id: string) => {
+    try {
+      await crud.remove(id);
+      message.success('已删除');
+      load();
+      onChanged?.();
+    } catch (e) {
+      message.error(errorText(e));
+    }
   };
 
   return (
-    <div>
+    <>
       <Space style={{ marginBottom: 12 }}>
-        <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-          新增
-        </Button>
+        <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>{addText || '新增'}</Button>
+        {extraActions}
       </Space>
       <Table
         rowKey="_id"
@@ -89,330 +116,478 @@ function CrudShell(props: {
             title: '操作',
             key: 'op',
             width: 130,
+            fixed: 'right',
             render: (_: any, row: any) => (
-              <Space size={4}>
-                <Button size="small" type="link" onClick={() => openEdit(row)}>
-                  编辑
-                </Button>
-                <Popconfirm title="确定删除？" onConfirm={() => del(row._id)}>
-                  <Button size="small" type="link" danger>
-                    删除
-                  </Button>
+              <Space size={2}>
+                <Button size="small" type="link" onClick={() => openEdit(row)}>编辑</Button>
+                <Popconfirm title="确定删除？" onConfirm={() => remove(row._id)}>
+                  <Button size="small" type="link" danger>删除</Button>
                 </Popconfirm>
               </Space>
             ),
           },
         ]}
-        pagination={{ pageSize: 10 }}
+        pagination={{ pageSize: 15, showSizeChanger: true }}
+        scroll={{ x: 'max-content' }}
       />
       <Modal
-        title={editing ? '编辑' : '新增'}
+        title={editing ? '编辑' : addText || '新增'}
         open={open}
         onOk={save}
+        confirmLoading={saving}
         onCancel={() => setOpen(false)}
         destroyOnClose
-        width={560}
+        width={modalWidth || 620}
       >
-        <Form form={form} layout="vertical">
-          {renderForm()}
-        </Form>
+        <Form form={form} layout="vertical">{renderForm(form)}</Form>
       </Modal>
-    </div>
+    </>
   );
 }
 
-/* ============ 销售站点 ============ */
-function SalesSiteTab() {
-  const columns: ColumnsType<any> = [
-    { title: '站点编码', dataIndex: 'code', width: 100 },
-    { title: '站点名称', dataIndex: 'name', width: 120 },
+function EnabledTag({ value }: { value: boolean }) {
+  return <Tag color={value ? 'green' : 'default'}>{value ? '启用' : '停用'}</Tag>;
+}
+
+function SiteFactoryTab({ onImport }: { onImport: () => void }) {
+  const siteColumns: ColumnsType<any> = [
+    { title: '站点名称', dataIndex: 'name', width: 180 },
     {
-      title: '采集源',
-      dataIndex: 'source',
-      width: 120,
-      render: (v) => <Tag color={SITE_META[v]?.color}>{SITE_META[v]?.label || v}</Tag>,
+      title: '工厂编码', dataIndex: 'factoryId', width: 140,
+      render: (v: any) => v?.code || <Tag color="orange">未配置</Tag>,
     },
-    { title: '备注', dataIndex: 'remark', ellipsis: true },
+    {
+      title: '工厂名称', dataIndex: 'factoryId', width: 220,
+      render: (v: any) => v?.name || '-',
+    },
+    { title: '状态', dataIndex: 'enabled', width: 90, render: (v) => <EnabledTag value={v !== false} /> },
+    { title: '备注', dataIndex: 'remark', width: 240, ellipsis: true },
   ];
+
   return (
-    <CrudShell
-      api={api.master.salesSites}
-      columns={columns}
-      emptyForm={() => ({ code: '', name: '', source: 'obrase', remark: '' })}
-      renderForm={() => (
-        <>
-          <Form.Item name="code" label="站点编码" rules={[{ required: true }]}>
-            <Input placeholder="如 1=多鸿 / 2=汉森" />
-          </Form.Item>
-          <Form.Item name="name" label="站点名称" rules={[{ required: true }]}>
-            <Input placeholder="如 多鸿 / 汉森" />
-          </Form.Item>
-          <Form.Item name="source" label="采集源" rules={[{ required: true }]}>
-            <Select
-              options={[
-                { value: 'obrase', label: '多鸿' },
-                { value: 'hosonshop', label: '汉森' },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item name="remark" label="备注">
-            <Input.TextArea rows={2} />
-          </Form.Item>
-        </>
-      )}
-    />
+    <>
+      <Alert type="info" showIcon style={{ marginBottom: 12 }} message="直接维护站点与工厂的对应关系；保存时系统会自动建立可供产品规格引用的工厂记录。" />
+      <CrudShell
+        api={api.master.salesSites}
+        columns={siteColumns}
+        addText="新增"
+        extraActions={<Button icon={<FileExcelOutlined />} onClick={onImport}>Excel 导入</Button>}
+        mapEditing={(row) => ({
+          ...row,
+          factoryCode: row.factoryId?.code || '',
+          factoryName: row.factoryId?.name || '',
+        })}
+        emptyForm={() => ({ name: '', factoryCode: '', factoryName: '', enabled: true, remark: '' })}
+        renderForm={() => <>
+          <Form.Item name="name" label="站点名称" rules={[{ required: true }]}><Input placeholder="如 美国站点" /></Form.Item>
+          <Form.Item name="factoryCode" label="工厂编码" rules={[{ required: true }]}><Input placeholder="如 G10203" /></Form.Item>
+          <Form.Item name="factoryName" label="工厂名称" rules={[{ required: true }]}><Input placeholder="请输入工厂名称" /></Form.Item>
+          <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
+          <Form.Item name="remark" label="备注"><Input.TextArea rows={2} /></Form.Item>
+        </>}
+      />
+    </>
   );
 }
 
-/* ============ 工厂 ============ */
-function FactoryTab() {
+function ProductSpecTab() {
+  const [factories, setFactories] = useState<any[]>([]);
+  const [materials, setMaterials] = useState<any[]>([]);
+  useEffect(() => {
+    Promise.all([api.master.factories.list(), api.master.materials.list()]).then(([f, m]) => {
+      setFactories(f); setMaterials(m);
+    });
+  }, []);
   const columns: ColumnsType<any> = [
-    { title: '工厂编码', dataIndex: 'code', width: 100 },
-    { title: '工厂名称', dataIndex: 'name', width: 140 },
-    { title: '联系方式', dataIndex: 'contact', width: 160, ellipsis: true },
-    {
-      title: '产品型号',
-      dataIndex: 'models',
-      render: (v: string[]) =>
-        (v || []).map((m) => <Tag key={m}>{m}</Tag>),
-    },
-    {
-      title: '颜色',
-      dataIndex: 'colors',
-      render: (v: string[]) => (v || []).map((c) => <Tag key={c} color="blue">{c}</Tag>),
-    },
-    {
-      title: '绑定店铺数',
-      dataIndex: 'shopBindings',
-      width: 100,
-      render: (v: any[]) => (v || []).length,
-    },
+    { title: '工厂', dataIndex: 'factoryId', width: 190, render: (v) => v ? `${v.code} · ${v.name}` : '-' },
+    { title: '材质编码', dataIndex: 'materialId', width: 130, render: (v) => v?.code || '-' },
+    { title: '材质名称', dataIndex: 'materialId', width: 200, render: (v) => v?.name || '-' },
+    { title: '机型', dataIndex: 'model', width: 180 },
+    { title: '颜色', dataIndex: 'color', width: 130, render: (v) => <Tag color="blue">{v}</Tag> },
+    { title: '工厂货号', dataIndex: 'factorySku', width: 150 },
+    { title: '状态', dataIndex: 'enabled', width: 90, render: (v) => <EnabledTag value={v !== false} /> },
+    { title: '备注', dataIndex: 'remark', width: 220, ellipsis: true },
   ];
-  return (
+  return <>
+    <Alert type="info" showIcon style={{ marginBottom: 12 }} message="一条记录代表工厂可生产的一个“材质 + 机型 + 颜色”组合；颜色末尾的 [0] 保存时会自动清理。" />
     <CrudShell
-      api={api.master.factories}
+      api={api.master.factoryProductSpecs}
       columns={columns}
-      emptyForm={() => ({ code: '', name: '', contact: '', models: [], colors: [], shopBindings: [], remark: '' })}
-      renderForm={() => (
-        <>
-          <Form.Item name="code" label="工厂编码" rules={[{ required: true }]} extra="用于五段编码的工厂段值">
-            <Input placeholder="如 F01" />
-          </Form.Item>
-          <Form.Item name="name" label="工厂名称" rules={[{ required: true }]}>
-            <Input />
-          </Form.Item>
-          <Form.Item name="contact" label="联系方式">
-            <Input />
-          </Form.Item>
-          <Form.Item name="models" label="产品型号">
-            <Select mode="tags" placeholder="输入后回车添加，可多个" />
-          </Form.Item>
-          <Form.Item name="colors" label="颜色">
-            <Select mode="tags" placeholder="输入后回车添加，可多个" />
-          </Form.Item>
-          <Form.Item label="店铺↔工厂绑定">
-            <Form.List name="shopBindings">
-              {(fields, { add, remove }) => (
-                <>
-                  {fields.map((f) => (
-                    <Space key={f.key} align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
-                      <Form.Item {...f} name={[f.name, 'site']} style={{ marginBottom: 0 }}>
-                        <Select
-                          style={{ width: 120 }}
-                          placeholder="站点"
-                          options={[
-                            { value: 'obrase', label: '多鸿' },
-                            { value: 'hosonshop', label: '汉森' },
-                          ]}
-                        />
-                      </Form.Item>
-                      <Form.Item {...f} name={[f.name, 'shop']} style={{ marginBottom: 0 }}>
-                        <Input style={{ width: 220 }} placeholder="店铺名（与订单 salesSite 一致）" />
-                      </Form.Item>
-                      <Button danger type="link" onClick={() => remove(f.name)}>
-                        移除
-                      </Button>
-                    </Space>
-                  ))}
-                  <Button type="dashed" onClick={() => add({ site: 'obrase', shop: '' })}>
-                    添加绑定
-                  </Button>
-                </>
-              )}
-            </Form.List>
-          </Form.Item>
-          <Form.Item name="remark" label="备注">
-            <Input.TextArea rows={2} />
-          </Form.Item>
-        </>
-      )}
+      addText="新增产品规格"
+      mapEditing={(r) => ({ ...r, factoryId: r.factoryId?._id, materialId: r.materialId?._id })}
+      emptyForm={() => ({ factoryId: null, materialId: null, model: '', color: '', factorySku: '', enabled: true, remark: '' })}
+      renderForm={() => <>
+        <Form.Item name="factoryId" label="工厂" rules={[{ required: true }]}>
+          <Select showSearch optionFilterProp="label" options={factories.map((f) => ({ value: f._id, label: `${f.code} · ${f.name}` }))} />
+        </Form.Item>
+        <Form.Item name="materialId" label="材质" rules={[{ required: true }]}>
+          <Select showSearch optionFilterProp="label" options={materials.filter((m) => m.enabled !== false).map((m) => ({ value: m._id, label: `${m.code} · ${m.name}` }))} />
+        </Form.Item>
+        <Form.Item name="model" label="机型" rules={[{ required: true }]}><Input placeholder="如 苹果13PROMAX" /></Form.Item>
+        <Form.Item name="color" label="颜色" rules={[{ required: true }]}><Input placeholder="如 黑色" /></Form.Item>
+        <Form.Item name="factorySku" label="工厂货号"><Input /></Form.Item>
+        <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
+        <Form.Item name="remark" label="生产备注"><Input.TextArea rows={2} /></Form.Item>
+      </>}
     />
-  );
+  </>;
 }
 
-/* ============ 快递规则 ============ */
-function CourierRuleTab() {
+function MaterialTab() {
+  const [importOpen, setImportOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<any>(null);
+  const [dataVersion, setDataVersion] = useState(0);
   const columns: ColumnsType<any> = [
-    { title: '规则名', dataIndex: 'name', width: 140 },
-    {
-      title: '匹配字段',
-      dataIndex: 'matchField',
-      width: 120,
-      render: (v) =>
-        ({ country: '国家', province: '省', addressKeyword: '地址关键词' } as any)[v] || v,
-    },
-    {
-      title: '算子',
-      dataIndex: 'op',
-      width: 90,
-      render: (v) => ({ equals: '等于', contains: '包含', startsWith: '前缀' } as any)[v] || v,
-    },
-    { title: '匹配值', dataIndex: 'value', width: 120 },
-    { title: '快递公司', dataIndex: 'courier', width: 120 },
-    { title: '优先级', dataIndex: 'priority', width: 80 },
-    {
-      title: '启用',
-      dataIndex: 'enabled',
-      width: 80,
-      render: (v) => <Tag color={v ? 'green' : 'default'}>{v ? '启用' : '停用'}</Tag>,
-    },
+    { title: '材质名称', dataIndex: 'name', width: 240 },
+    { title: '材质编码', dataIndex: 'code', width: 170, render: (v) => <Typography.Text code>{v}</Typography.Text> },
+    { title: '状态', dataIndex: 'enabled', width: 90, render: (v) => <EnabledTag value={v !== false} /> },
+    { title: '备注', dataIndex: 'remark', width: 300, ellipsis: true },
   ];
-  return (
+
+  const importExcel = async (file: File) => {
+    if (file.size > 30 * 1024 * 1024) {
+      message.error('导入文件不能超过 30MB');
+      return;
+    }
+    try {
+      setImporting(true);
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const result = await api.master.importMaterials(file.name, base64);
+      setImportOpen(false);
+      setImportResult(result);
+      setDataVersion((value) => value + 1);
+      message.success('材质编码导入完成');
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const downloadTemplate = async () => {
+    try {
+      await api.master.downloadMaterialImportTemplate();
+      message.success('模板已下载');
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  return <>
+    <Alert type="info" showIcon style={{ marginBottom: 12 }} message="材质编码默认按中文名称拼音首字母大写生成，也可以手工调整；已被产品规格引用的材质不能删除，可以改为停用。" />
     <CrudShell
-      api={api.master.courierRules}
+      key={dataVersion}
+      api={api.master.materials}
       columns={columns}
-      emptyForm={() => ({ name: '', matchField: 'country', op: 'equals', value: '', courier: '', priority: 0, enabled: true })}
-      renderForm={() => (
-        <>
-          <Form.Item name="name" label="规则名" rules={[{ required: true }]}>
-            <Input />
-          </Form.Item>
-          <Form.Item name="matchField" label="匹配字段" rules={[{ required: true }]}>
-            <Select
-              options={[
-                { value: 'country', label: '收货国家' },
-                { value: 'province', label: '省' },
-                { value: 'addressKeyword', label: '地址关键词' },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item name="op" label="算子" rules={[{ required: true }]}>
-            <Select
-              options={[
-                { value: 'equals', label: '等于' },
-                { value: 'contains', label: '包含' },
-                { value: 'startsWith', label: '前缀' },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item name="value" label="匹配值" rules={[{ required: true }]}>
-            <Input placeholder="如 US / 广东省 / PO Box" />
-          </Form.Item>
-          <Form.Item name="courier" label="快递公司" rules={[{ required: true }]}>
-            <Input placeholder="如 燕文 / 云途 / 顺丰" />
-          </Form.Item>
-          <Form.Item name="priority" label="优先级（数值大优先）">
-            <InputNumber min={0} style={{ width: '100%' }} />
-          </Form.Item>
-          <Form.Item name="enabled" label="启用" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-        </>
-      )}
+      addText="新增"
+      extraActions={<Button icon={<FileExcelOutlined />} onClick={() => setImportOpen(true)}>Excel 导入</Button>}
+      emptyForm={() => ({ code: '', name: '', enabled: true, remark: '' })}
+      renderForm={(form) => <>
+        <Form.Item name="name" label="材质名称" rules={[{ required: true, message: '请输入材质名称' }]}>
+          <Input
+            placeholder="如 精孔肤感磁吸壳"
+            onBlur={async (e) => {
+              if (form.getFieldValue('code') || !e.target.value.trim()) return;
+              try {
+                const { code } = await api.master.materialCodePreview(e.target.value.trim());
+                form.setFieldValue('code', code);
+              } catch (err) { message.error(errorText(err)); }
+            }}
+          />
+        </Form.Item>
+        <Form.Item name="code" label="材质编码" extra="名称输入完成后自动生成；如有重码可手工修改" rules={[{ pattern: /^[A-Za-z0-9]*$/, message: '只能输入字母或数字' }]}>
+          <Input placeholder="留空自动生成" style={{ textTransform: 'uppercase' }} />
+        </Form.Item>
+        <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
+        <Form.Item name="remark" label="备注"><Input.TextArea rows={2} /></Form.Item>
+      </>}
     />
-  );
+    <Modal
+      title="导入材质编码"
+      open={importOpen}
+      onCancel={() => !importing && setImportOpen(false)}
+      footer={null}
+      width={680}
+      maskClosable={!importing}
+      closable={!importing}
+    >
+      <Typography.Title level={5}>导入注意事项</Typography.Title>
+      <ul style={{ paddingLeft: 22, lineHeight: 1.9, color: 'rgba(0,0,0,0.65)' }}>
+        <li>支持 .xlsx 和 .xls，文件大小不能超过 30MB。</li>
+        <li>不要修改“材质编码”工作表名称和第一行字段名称。</li>
+        <li>材质名称不能为空；材质编码留空时，系统会按名称自动生成拼音首字母大写编码。</li>
+        <li>同名或同编码的材质会更新；名称与编码分别命中不同数据时会跳过并提示冲突。</li>
+        <li>导入完成后请检查结果弹窗中的“跳过”和“冲突”明细。</li>
+      </ul>
+      <div style={{ background: '#f5f7fa', borderRadius: 8, padding: 16, marginTop: 16 }}>
+        <Typography.Text strong>第一次导入？</Typography.Text>
+        <Typography.Paragraph type="secondary" style={{ margin: '6px 0 12px' }}>
+          请先下载材质编码导入模板，按照示例填写后再选择文件。
+        </Typography.Paragraph>
+        <Button icon={<DownloadOutlined />} onClick={downloadTemplate}>下载导入模板</Button>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 24 }}>
+        <Button disabled={importing} onClick={() => setImportOpen(false)}>取消</Button>
+        <Upload
+          accept=".xlsx,.xls"
+          showUploadList={false}
+          disabled={importing}
+          beforeUpload={(file) => {
+            void importExcel(file as File);
+            return Upload.LIST_IGNORE;
+          }}
+        >
+          <Button type="primary" icon={<UploadOutlined />} loading={importing}>选择文件并导入</Button>
+        </Upload>
+      </div>
+    </Modal>
+    <Modal
+      title="材质编码导入结果"
+      open={!!importResult}
+      onCancel={() => setImportResult(null)}
+      footer={<Button type="primary" onClick={() => setImportResult(null)}>知道了</Button>}
+    >
+      {importResult && <Space direction="vertical" size={8} style={{ width: '100%' }}>
+        <Typography.Text>文件：{importResult.fileName}</Typography.Text>
+        <Typography.Text>新增：{importResult.created} 条</Typography.Text>
+        <Typography.Text>更新：{importResult.updated} 条</Typography.Text>
+        <Typography.Text>跳过：{importResult.skipped} 条</Typography.Text>
+        {!!importResult.conflicts?.length && <Alert
+          type="warning"
+          showIcon
+          message={`发现 ${importResult.conflicts.length} 项冲突或提示`}
+          description={<div style={{ maxHeight: 220, overflow: 'auto' }}>{importResult.conflicts.map((item: string, index: number) => <div key={index}>• {item}</div>)}</div>}
+        />}
+      </Space>}
+    </Modal>
+  </>;
 }
 
-/* ============ 编码规则（五段，先行建表） ============ */
-function EncodeRuleTab() {
+function ShippingRuleForm({ form, sites, platforms, warehouses, materials, templateNames }: { form: FormInstance; sites: any[]; platforms: any[]; warehouses: string[]; materials: any[]; templateNames: string[] }) {
+  const [similarNames, setSimilarNames] = useState<string[]>([]);
+  return <>
+    <Form.Item name="_id" hidden><Input /></Form.Item>
+    <Form.Item name="site" label="站点" rules={[{ required: true, message: '请选择站点' }]}>
+      <Select showSearch optionFilterProp="label" placeholder="请选择站点" options={sites.map((item) => ({ value: item.name, label: item.name }))} />
+    </Form.Item>
+    <Form.Item name="platform" label="平台" rules={[{ required: true, message: '请选择平台' }]}>
+      <AutoComplete
+        placeholder="搜索并选择平台，或输入平台名称"
+        options={platforms.flatMap((item) => [
+          { value: item.key, label: item.name ? `${item.name}（${item.key}）` : item.key },
+          ...(item.name && item.name !== item.key ? [{ value: item.name, label: item.name }] : []),
+        ])}
+        filterOption={(input, option) => String(option?.label || option?.value || '').toLowerCase().includes(input.toLowerCase())}
+      />
+    </Form.Item>
+    <Form.Item name="warehouse" label="仓库" rules={[{ required: true, message: '请选择或输入仓库' }]}>
+      <AutoComplete options={warehouses.map((value) => ({ value }))} placeholder="如 德国仓、法国仓" />
+    </Form.Item>
+    <Form.Item name="countryName" label="到货国家" rules={[{ required: true, message: '请输入到货国家' }]}>
+      <Input placeholder="如 法国、德国" />
+    </Form.Item>
+    <Form.Item
+      name="applicableMaterials"
+      label="适用材质"
+      extra="留空表示该国家的默认规则；只有某些材质需要切换仓库时才选择材质"
+    >
+      <Select
+        mode="multiple"
+        showSearch
+        optionFilterProp="label"
+        placeholder="默认规则请留空；例外规则请选择材质"
+        options={materials.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.name}（${item.code}）` }))}
+      />
+    </Form.Item>
+    <Form.Item name="templateName" label="面单模板" rules={[{ required: true, message: '请选择或输入面单模板' }]}>
+      <AutoComplete
+        options={templateNames.map((name) => ({ value: name }))}
+        placeholder="搜索并选择已有模板，或输入新名称"
+        filterOption={(input, option) => String(option?.value || '').toLowerCase().includes(input.toLowerCase())}
+        onChange={() => setSimilarNames([])}
+        onBlur={async () => {
+          const name = String(form.getFieldValue('templateName') || '').trim();
+          if (!name) return;
+          try {
+            const result = await api.master.shippingTemplateNameSimilarity(name, form.getFieldValue('_id'));
+            setSimilarNames((result.matches || []).map((item: any) => item.templateName));
+          } catch (error) {
+            message.error(errorText(error));
+          }
+        }}
+      />
+    </Form.Item>
+    {!!similarNames.length && <Alert
+      type="warning"
+      showIcon
+      style={{ marginBottom: 16 }}
+      message="发现相似的面单名称"
+      description={`已有：${similarNames.join('、')}。请确认是否应直接使用已有名称，避免重复维护。`}
+    />}
+    <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
+    <Form.Item name="remark" label="备注"><Input.TextArea rows={2} /></Form.Item>
+  </>;
+}
+
+function ShippingTemplateTab() {
+  const [sites, setSites] = useState<any[]>([]);
+  const [platforms, setPlatforms] = useState<any[]>([]);
+  const [warehouses, setWarehouses] = useState<string[]>([]);
+  const [materials, setMaterials] = useState<any[]>([]);
+  const [templateNames, setTemplateNames] = useState<string[]>([]);
+  useEffect(() => {
+    Promise.all([api.master.salesSites.list(), api.sources(), api.master.shippingTemplateRules.list(), api.master.materials.list()])
+      .then(([siteRows, platformRows, ruleRows, materialRows]) => {
+        setSites(siteRows);
+        setPlatforms(platformRows);
+        setWarehouses([...new Set(ruleRows.map((item: any) => item.warehouse).filter(Boolean))] as string[]);
+        setMaterials(materialRows);
+        setTemplateNames([...new Set(ruleRows.map((item: any) => item.templateName).filter(Boolean))] as string[]);
+      })
+      .catch((error) => message.error(errorText(error)));
+  }, []);
   const columns: ColumnsType<any> = [
-    { title: '规则名', dataIndex: 'name', width: 160 },
+    { title: '站点', dataIndex: 'site', width: 220 },
+    { title: '平台', dataIndex: 'platform', width: 200 },
+    { title: '仓库', dataIndex: 'warehouse', width: 150 },
+    { title: '到货国家', dataIndex: 'countryName', width: 160 },
     {
-      title: '段数',
-      dataIndex: 'segments',
-      width: 80,
-      render: (v: any[]) => (v || []).length,
+      title: '适用材质', dataIndex: 'applicableMaterials', width: 260,
+      render: (value: string[]) => value?.length ? value.map((item) => <Tag color="orange" key={item}>{item}</Tag>) : <Tag color="blue">国家默认</Tag>,
     },
-    {
-      title: '启用',
-      dataIndex: 'enabled',
-      width: 80,
-      render: (v) => <Tag color={v ? 'green' : 'default'}>{v ? '启用' : '停用'}</Tag>,
-    },
+    { title: '面单模板', dataIndex: 'templateName', width: 260 },
+    { title: '状态', dataIndex: 'enabled', width: 90, render: (v) => <EnabledTag value={v !== false} /> },
+    { title: '备注', dataIndex: 'remark', width: 220, ellipsis: true },
   ];
-  return (
-    <CrudShell
-      api={api.master.encodeRules}
-      columns={columns}
-      emptyForm={() => ({ name: '', segments: [{ seg: 1, label: '', type: 'const', value: '' }], enabled: true })}
-      renderForm={() => (
-        <>
-          <Form.Item name="name" label="规则名" rules={[{ required: true }]}>
-            <Input placeholder="如 默认五段编码" />
-          </Form.Item>
-          <Form.Item label="五段定义（段1→段5）" extra="类型：常量=固定值；字段=取订单/商品属性；序号=自增流水">
-            <Form.List name="segments">
-              {(fields, { add, remove }) => (
-                <>
-                  {fields.map((f) => (
-                    <Space key={f.key} align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
-                      <Form.Item {...f} name={[f.name, 'seg']} style={{ marginBottom: 0 }}>
-                        <InputNumber min={1} max={5} placeholder="段" style={{ width: 56 }} />
-                      </Form.Item>
-                      <Form.Item {...f} name={[f.name, 'label']} style={{ marginBottom: 0 }}>
-                        <Input style={{ width: 110 }} placeholder="段名(如站点)" />
-                      </Form.Item>
-                      <Form.Item {...f} name={[f.name, 'type']} style={{ marginBottom: 0 }}>
-                        <Select
-                          style={{ width: 100 }}
-                          options={[
-                            { value: 'const', label: '常量' },
-                            { value: 'field', label: '字段' },
-                            { value: 'seq', label: '序号' },
-                          ]}
-                        />
-                      </Form.Item>
-                      <Form.Item {...f} name={[f.name, 'value']} style={{ marginBottom: 0 }}>
-                        <Input style={{ width: 160 }} placeholder="常量/字段路径" />
-                      </Form.Item>
-                      <Button danger type="link" onClick={() => remove(f.name)}>
-                        移除
-                      </Button>
-                    </Space>
-                  ))}
-                  <Button type="dashed" onClick={() => add({ seg: fields.length + 1, label: '', type: 'const', value: '' })}>
-                    添加段
-                  </Button>
-                </>
-              )}
-            </Form.List>
-          </Form.Item>
-          <Form.Item name="enabled" label="启用" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-        </>
-      )}
+  return <>
+    <Alert
+      type="info"
+      showIcon
+      style={{ marginBottom: 12 }}
+      message="正常情况下每个国家维护一条默认面单规则；欧洲跨仓只需增加材质例外规则，材质例外优先于国家默认规则。"
     />
-  );
+    <CrudShell
+      api={api.master.shippingTemplateRules}
+      columns={columns}
+      addText="新增"
+      emptyForm={() => ({ matchType: 'sitePlatform', site: '', platform: '', warehouse: '', countryName: '', applicableMaterials: [], templateName: '', enabled: true, remark: '' })}
+      mapEditing={(row) => ({ ...row, applicableMaterials: row.applicableMaterials || [] })}
+      renderForm={(form) => <ShippingRuleForm form={form} sites={sites} platforms={platforms} warehouses={warehouses} materials={materials} templateNames={templateNames} />}
+    />
+  </>;
 }
 
 export default function MasterData() {
+  const [importing, setImporting] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importResult, setImportResult] = useState<any>(null);
+  const [dataVersion, setDataVersion] = useState(0);
+
+  const importExcel = async (file: File) => {
+    try {
+      setImporting(true);
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const result = await api.master.importExcel(file.name, base64);
+      setImportOpen(false);
+      setImportResult(result);
+      setDataVersion((x) => x + 1);
+      message.success('Excel 初始化导入完成');
+    } catch (e) {
+      message.error(errorText(e));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const downloadTemplate = async () => {
+    try {
+      await api.master.downloadImportTemplate();
+      message.success('模板已下载');
+    } catch (e) {
+      message.error(errorText(e));
+    }
+  };
+
+  const items = useMemo(() => [
+    { key: 'siteFactory', label: '站点工厂', children: <SiteFactoryTab onImport={() => setImportOpen(true)} /> },
+    { key: 'productSpecs', label: '工厂产品规格', children: <ProductSpecTab /> },
+    { key: 'materials', label: '材质编码', children: <MaterialTab /> },
+    { key: 'shipping', label: '国家面单模板', children: <ShippingTemplateTab /> },
+  ], [dataVersion]);
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-      <Typography.Title level={4} style={{ marginTop: 0, marginBottom: 12 }}>
-        主数据管理
-      </Typography.Title>
-      <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-        <Tabs
-          defaultActiveKey="salesSites"
-          items={[
-            { key: 'salesSites', label: '销售站点', children: <SalesSiteTab /> },
-            { key: 'factories', label: '工厂 / 资料 / 绑定', children: <FactoryTab /> },
-            { key: 'courierRules', label: '快递规则', children: <CourierRuleTab /> },
-            { key: 'encodeRules', label: '编码规则', children: <EncodeRuleTab /> },
-          ]}
-        />
-      </div>
+    <div className="master-data-page">
+      <Typography.Title level={4} style={{ marginTop: 0, marginBottom: 4 }}>维表管理</Typography.Title>
+      <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
+        维护订单匹配所需的站点、工厂、生产规格、材质编码和快递面单模板。
+      </Typography.Paragraph>
+      <Card key={dataVersion} styles={{ body: { paddingTop: 8 } }}>
+        <Tabs defaultActiveKey="siteFactory" items={items} destroyInactiveTabPane={false} />
+      </Card>
+      <Modal
+        title="导入站点工厂关系"
+        open={importOpen}
+        onCancel={() => !importing && setImportOpen(false)}
+        footer={null}
+        width={680}
+        maskClosable={!importing}
+        closable={!importing}
+      >
+        <Typography.Title level={5}>导入注意事项</Typography.Title>
+        <ul style={{ paddingLeft: 22, lineHeight: 1.9, color: 'rgba(0,0,0,0.65)' }}>
+          <li>支持 .xlsx 和 .xls，文件大小不能超过 30MB。</li>
+          <li>不要修改“站点工厂”工作表名称和第一行字段名称。</li>
+          <li>每一行维护一个站点及其对应工厂，站点名称和工厂编码不能为空。</li>
+          <li>重复导入不会清空已有数据；同名站点会更新为本次文件中的工厂。</li>
+          <li>导入完成后请检查结果弹窗中的“跳过”和“冲突”明细。</li>
+        </ul>
+        <div style={{ background: '#f5f7fa', borderRadius: 8, padding: 16, marginTop: 16 }}>
+          <Typography.Text strong>第一次导入？</Typography.Text>
+          <Typography.Paragraph type="secondary" style={{ margin: '6px 0 12px' }}>
+            请先下载站点工厂导入模板，按照示例填写后再选择文件。
+          </Typography.Paragraph>
+          <Button icon={<DownloadOutlined />} onClick={downloadTemplate}>下载导入模板</Button>
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 24 }}>
+          <Button disabled={importing} onClick={() => setImportOpen(false)}>取消</Button>
+          <Upload
+            accept=".xlsx,.xls"
+            showUploadList={false}
+            disabled={importing}
+            beforeUpload={(file) => {
+              void importExcel(file as File);
+              return Upload.LIST_IGNORE;
+            }}
+          >
+            <Button type="primary" icon={<UploadOutlined />} loading={importing}>选择文件并导入</Button>
+          </Upload>
+        </div>
+      </Modal>
+      <Modal title="站点工厂导入结果" open={!!importResult} onCancel={() => setImportResult(null)} footer={<Button type="primary" onClick={() => setImportResult(null)}>知道了</Button>}>
+        {importResult && <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Typography.Text>文件：{importResult.fileName}</Typography.Text>
+          <Typography.Text>站点关系：{importResult.sites} 条</Typography.Text>
+          <Typography.Text>工厂：{importResult.factories} 条</Typography.Text>
+          <Typography.Text>跳过：{importResult.skipped} 条</Typography.Text>
+          {!!importResult.conflicts?.length && <Alert
+            type="warning"
+            showIcon
+            message={`发现 ${importResult.conflicts.length} 项冲突或提示`}
+            description={<div style={{ maxHeight: 220, overflow: 'auto' }}>{importResult.conflicts.map((x: string, i: number) => <div key={i}>• {x}</div>)}</div>}
+          />}
+        </Space>}
+      </Modal>
     </div>
   );
 }

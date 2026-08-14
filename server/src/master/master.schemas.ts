@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { HydratedDocument } from 'mongoose';
+import { HydratedDocument, Types } from 'mongoose';
 
 /* ============ 销售站点 salesSites（需求1 站点定义） ============ */
 @Schema({ collection: 'salesSites', timestamps: true })
@@ -9,12 +9,19 @@ export class SalesSite {
   code: string;
 
   /** 站点名称：多鸿 / 汉森 */
-  @Prop({ required: true })
+  @Prop({ required: true, unique: true })
   name: string;
 
   /** 对应采集源：obrase / hosonshop */
   @Prop({ required: true })
   source: string;
+
+  /** 一个站点只绑定一家工厂 */
+  @Prop({ type: Types.ObjectId, ref: 'Factory', default: null, index: true })
+  factoryId: Types.ObjectId | null;
+
+  @Prop({ default: true })
+  enabled: boolean;
 
   @Prop({ default: '' })
   remark: string;
@@ -61,6 +68,116 @@ export class Factory {
 }
 export const FactorySchema = SchemaFactory.createForClass(Factory);
 export type FactoryDocument = HydratedDocument<Factory>;
+
+/* ============ 公共材质主数据 ============ */
+@Schema({ collection: 'materials', timestamps: true })
+export class Material {
+  /** 中文名称拼音首字母，创建时可由服务端自动生成 */
+  @Prop({ required: true, unique: true, uppercase: true, trim: true })
+  code: string;
+
+  @Prop({ required: true, unique: true, trim: true })
+  name: string;
+
+  @Prop({ type: [String], default: [] })
+  aliases: string[];
+
+  @Prop({ type: [String], default: [] })
+  codeAliases: string[];
+
+  @Prop({ default: true })
+  enabled: boolean;
+
+  @Prop({ default: '' })
+  remark: string;
+}
+export const MaterialSchema = SchemaFactory.createForClass(Material);
+export type MaterialDocument = HydratedDocument<Material>;
+
+/* ============ 工厂产品规格（工厂 + 材质 + 机型 + 颜色） ============ */
+@Schema({ collection: 'factoryProductSpecs', timestamps: true })
+export class FactoryProductSpec {
+  @Prop({ type: Types.ObjectId, ref: 'Factory', required: true, index: true })
+  factoryId: Types.ObjectId;
+
+  @Prop({ type: Types.ObjectId, ref: 'Material', required: true, index: true })
+  materialId: Types.ObjectId;
+
+  @Prop({ required: true, trim: true, index: true })
+  model: string;
+
+  @Prop({ required: true, trim: true, index: true })
+  color: string;
+
+  @Prop({ default: '' })
+  factorySku: string;
+
+  @Prop({ default: true })
+  enabled: boolean;
+
+  @Prop({ default: '' })
+  remark: string;
+}
+export const FactoryProductSpecSchema = SchemaFactory.createForClass(FactoryProductSpec);
+FactoryProductSpecSchema.index(
+  { factoryId: 1, materialId: 1, model: 1, color: 1 },
+  { unique: true },
+);
+export type FactoryProductSpecDocument = HydratedDocument<FactoryProductSpec>;
+
+/* ============ 收货国家与快递面单模板 ============ */
+@Schema({ collection: 'shippingTemplateRules', timestamps: true })
+export class ShippingTemplateRule {
+  /** 兼容旧数据：未设置时按国家默认规则处理 */
+  @Prop({ enum: ['sitePlatform', 'site', 'platform', 'countryState', 'country'], default: 'sitePlatform', index: true })
+  matchType: 'sitePlatform' | 'site' | 'platform' | 'countryState' | 'country';
+
+  /** 在站点+平台范围内，按整国或州/区域匹配 */
+  @Prop({ enum: ['country', 'stateRegion'], default: 'country', index: true })
+  addressMatchType: 'country' | 'stateRegion';
+
+  @Prop({ default: '', trim: true })
+  regionName: string;
+
+  @Prop({ default: '', trim: true })
+  warehouse: string;
+
+  /** 留空表示国家默认规则；填写后作为材质例外规则优先匹配 */
+  @Prop({ type: [String], default: [] })
+  applicableMaterials: string[];
+
+  /** 站点固定模板规则使用，对应订单 salesSite */
+  @Prop({ default: '', trim: true })
+  site: string;
+
+  /** 平台固定模板规则使用，对应订单 source */
+  @Prop({ default: '', trim: true })
+  platform: string;
+
+  @Prop({ default: '', uppercase: true, trim: true })
+  countryCode: string;
+
+  @Prop({ default: '', trim: true })
+  countryName: string;
+
+  @Prop({ type: [String], default: [] })
+  countryAliases: string[];
+
+  /** 国家+州/省规则，可同时填写缩写和全称，例如 CA、California */
+  @Prop({ type: [String], default: [] })
+  states: string[];
+
+  @Prop({ required: true, trim: true })
+  templateName: string;
+
+  @Prop({ default: true })
+  enabled: boolean;
+
+  @Prop({ default: '' })
+  remark: string;
+}
+export const ShippingTemplateRuleSchema = SchemaFactory.createForClass(ShippingTemplateRule);
+export type ShippingTemplateRuleDocument = HydratedDocument<ShippingTemplateRule>;
 
 /* ============ 快递规则 courierRules（需求4 地址↔快递） ============ */
 @Schema({ collection: 'courierRules', timestamps: true })
