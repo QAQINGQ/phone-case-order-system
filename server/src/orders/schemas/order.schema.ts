@@ -94,6 +94,50 @@ export class Order {
   @Prop({ type: Date, default: null })
   pushbackAt: Date | null;
 
+  /** 图片匹配：匹配到的本地图库相对路径 */
+  @Prop({ default: null })
+  matchImage: string | null;
+
+  /** 图片匹配状态：pending 未处理 / review 待确认 / unmatched 未匹配 / matched 已匹配 / no_image 无订单图 */
+  @Prop({ default: 'pending', index: true })
+  matchStatus: string;
+
+  /** 匹配相似度/综合分，越接近 1 越相似 */
+  @Prop({ type: Number, default: null })
+  matchSimilarity: number | null;
+
+  /** 订单图计算出的哈希（避免重复下载计算） */
+  @Prop({ default: null })
+  matchHash: string | null;
+
+  /** Top 候选列表，供人工二次确认 */
+  @Prop({ type: [Object], default: [] })
+  matchCandidates: Array<Record<string, any>>;
+
+  /** Top1 与 Top2 的分数差，差距越大越可信 */
+  @Prop({ type: Number, default: null })
+  matchConfidenceGap: number | null;
+
+  /** 匹配来源：legacy_ahash / local_multi_feature / clip_faiss 等 */
+  @Prop({ default: null })
+  matchSource: string | null;
+
+  /** 是否人工确认过匹配结果 */
+  @Prop({ default: false })
+  matchConfirmed: boolean;
+
+  /** 人工确认时间 */
+  @Prop({ type: Date, default: null })
+  matchConfirmedAt: Date | null;
+
+  /** 人工标错/拒绝时间 */
+  @Prop({ type: Date, default: null })
+  matchRejectedAt: Date | null;
+
+  /** 最近一次匹配时间 */
+  @Prop({ type: Date, default: null })
+  matchedAt: Date | null;
+
   /** 接口返回的原始单条记录，字段不固定 */
   @Prop({ type: Object, required: true })
   raw: Record<string, any>;

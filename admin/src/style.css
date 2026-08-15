@@ -38,6 +38,18 @@ body {
   vertical-align: bottom;
 }
 
+/* 图片悬停遮罩：只显示眼睛图标，去掉「预览」文字 */
+.ant-image-mask-info {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0;
+  padding: 0 !important;
+}
+.ant-image-mask-info .anticon {
+  font-size: 16px;
+}
+
 /* 订单页：让页面级容器填满 Content 区域 */
 .orders-page {
   height: 100%;

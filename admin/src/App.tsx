@@ -6,6 +6,7 @@ import {
   DashboardOutlined,
   ApiOutlined,
   AppstoreOutlined,
+  PictureOutlined,
   LogoutOutlined,
 } from '@ant-design/icons';
 import Login from './pages/Login';
@@ -13,6 +14,7 @@ import Dashboard from './pages/Dashboard';
 import Orders from './pages/Orders';
 import Sources from './pages/Sources';
 import MasterData from './pages/MasterData';
+import ImageMatch from './pages/ImageMatch';
 import { clearToken, getToken } from './api';
 
 const { Sider, Header, Content } = Layout;
@@ -25,6 +27,7 @@ function Shell() {
   const items = [
     { key: '/dashboard', icon: <DashboardOutlined />, label: '概览' },
     { key: '/orders', icon: <DatabaseOutlined />, label: '订单数据' },
+    { key: '/image-match', icon: <PictureOutlined />, label: '图片匹配' },
     { key: '/sources', icon: <ApiOutlined />, label: '采集源' },
     { key: '/master', icon: <AppstoreOutlined />, label: '主数据' },
   ];
@@ -72,6 +75,7 @@ function Shell() {
           <Routes>
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/orders" element={<Orders />} />
+            <Route path="/image-match" element={<ImageMatch />} />
             <Route path="/sources" element={<Sources />} />
             <Route path="/master" element={<MasterData />} />
             <Route path="*" element={<Navigate to="/dashboard" replace />} />

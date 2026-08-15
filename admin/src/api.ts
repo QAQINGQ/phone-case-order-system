@@ -30,6 +30,13 @@ export function imgProxy(url?: string | null): string {
   return `${base}/api/image-proxy?url=${encodeURIComponent(url)}`;
 }
 
+/** 本地图库图片预览：后端只读取已配置图库根目录下的相对路径 */
+export function localImageUrl(relPath?: string | null): string {
+  if (!relPath) return '';
+  const base = getApiBase();
+  return `${base}/api/image-match/local-image?relPath=${encodeURIComponent(relPath)}`;
+}
+
 export const http = axios.create({ timeout: 60_000 });
 
 http.interceptors.request.use((config) => {
@@ -64,6 +71,13 @@ export interface OrderRow {
   isFirstOrder?: boolean;
   encode?: string | null;
   encodeStatus?: string;
+  matchImage?: string | null;
+  matchStatus?: string;
+  matchSimilarity?: number | null;
+  matchHash?: string | null;
+  matchCandidates?: any[];
+  matchConfidenceGap?: number | null;
+  matchConfirmed?: boolean;
   norm: Record<string, any>;
   items: any[];
   raw: Record<string, any>;
@@ -212,5 +226,38 @@ export const api = {
     },
     courierRules: crudApi('/api/courier-rules'),
     encodeRules: crudApi('/api/encode-rules'),
+  },
+
+  /** 图片匹配（图库哈希索引 + 订单匹配） */
+  imageMatch: {
+    config: () => http.get('/api/image-match/config').then((r) => r.data),
+    saveConfig: (body: {
+      galleryId?: string;
+      galleryName?: string;
+      rootPath?: string;
+      indexMode?: string;
+      maxDistance?: number;
+      autoThreshold?: number;
+      reviewThreshold?: number;
+    }) =>
+      http.put('/api/image-match/config', body).then((r) => r.data),
+    saveLocalGallery: (body: { rootPath: string; galleryName?: string; autoThreshold?: number; reviewThreshold?: number }) =>
+      http.put('/api/image-match/local-gallery', body).then((r) => r.data),
+    startIndex: () => http.post('/api/image-match/index/start').then((r) => r.data),
+    indexProgress: () => http.get('/api/image-match/index/progress').then((r) => r.data),
+    cancelIndex: () => http.post('/api/image-match/index/cancel').then((r) => r.data),
+    ingest: (galleryId: string, files: { relPath: string; fileName: string; gray: number[]; size: number; mtimeMs: number }[]) =>
+      http
+        .post('/api/image-match/ingest', { galleryId, files }, { timeout: 10 * 60_000 })
+        .then((r) => r.data),
+    stats: () => http.get('/api/image-match/stats').then((r) => r.data),
+    clearIndex: () => http.delete('/api/image-match/index').then((r) => r.data),
+    matchUrl: (url: string) => http.post('/api/image-match/match-url', { url }).then((r) => r.data),
+    matchOrder: (orderId: string) =>
+      http.post('/api/image-match/match-order', { orderId }, { timeout: 60_000 }).then((r) => r.data),
+    candidates: (orderId: string) => http.get(`/api/image-match/candidates/${orderId}`).then((r) => r.data),
+    confirm: (orderId: string, relPath: string) => http.post('/api/image-match/confirm', { orderId, relPath }).then((r) => r.data),
+    reject: (orderId: string) => http.post('/api/image-match/reject', { orderId }).then((r) => r.data),
+    undo: (orderId: string) => http.post('/api/image-match/undo', { orderId }).then((r) => r.data),
   },
 };

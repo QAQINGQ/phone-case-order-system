@@ -66,6 +66,10 @@ export class QueryDto {
 
   @IsOptional()
   @IsString()
+  matchStatus?: string;
+
+  @IsOptional()
+  @IsString()
   country?: string;
 
   @IsOptional()
