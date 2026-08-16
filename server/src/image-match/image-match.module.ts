@@ -3,6 +3,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { ImageConfig, ImageConfigSchema, ImageIndex, ImageIndexSchema } from './image-match.schemas';
 import { ImageMatchController } from './image-match.controller';
 import { ImageMatchService } from './image-match.service';
+import { EmbeddingService } from './embedding.service';
 import { Order, OrderSchema } from '../orders/schemas/order.schema';
 
 @Module({
@@ -14,6 +15,6 @@ import { Order, OrderSchema } from '../orders/schemas/order.schema';
     ]),
   ],
   controllers: [ImageMatchController],
-  providers: [ImageMatchService],
+  providers: [ImageMatchService, EmbeddingService],
 })
 export class ImageMatchModule {}

@@ -1,0 +1,11 @@
+# Siamese 微调训练管线依赖
+# pip install -r requirements.txt
+torch>=2.1
+transformers>=4.40
+onnx>=1.15
+onnxruntime>=1.17
+pymongo>=4.6
+Pillow>=10.0
+numpy>=1.24
+tqdm>=4.66
+requests>=2.31

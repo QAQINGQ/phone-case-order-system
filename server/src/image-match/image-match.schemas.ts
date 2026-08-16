@@ -46,6 +46,10 @@ export class ImageIndex {
   @Prop({ type: [Number], default: [] })
   color16: number[];
 
+  /** CLIP 语义向量（512 维 L2 归一化），featureVersion>=3 时生成 */
+  @Prop({ type: [Number], default: [] })
+  embedding: number[];
+
   /** 图片宽度 */
   @Prop({ default: 0 })
   width: number;

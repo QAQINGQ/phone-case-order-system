@@ -134,6 +134,14 @@ export class Order {
   @Prop({ type: Date, default: null })
   matchRejectedAt: Date | null;
 
+  /** 被人工拒绝过的本地图路径（难负样本，供 Siamese 微调训练） */
+  @Prop({ type: [String], default: [] })
+  matchRejectedImages: string[];
+
+  /** 人工确认时未选中的候选路径（难负样本，供 Siamese 微调训练） */
+  @Prop({ type: [String], default: [] })
+  matchNegativeSamples: string[];
+
   /** 最近一次匹配时间 */
   @Prop({ type: Date, default: null })
   matchedAt: Date | null;

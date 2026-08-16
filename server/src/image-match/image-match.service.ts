@@ -7,13 +7,15 @@ import { createReadStream } from 'fs';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { ImageConfig, ImageConfigDocument, ImageIndex, ImageIndexDocument } from './image-match.schemas';
+import { EmbeddingService, cosineSimilarity } from './embedding.service';
 import { Order, OrderDocument } from '../orders/schemas/order.schema';
 
 const CFG_KEY = 'main';
-const FEATURE_VERSION = 2;
+const FEATURE_VERSION = 3;
 const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp']);
 const DEFAULT_AUTO_THRESHOLD = 0.84;
 const DEFAULT_REVIEW_THRESHOLD = 0.45;
+/** 无 embedding（模型未就绪/加载失败）时回退旧特征，融合权重见 rankCandidate */
 
 /** 平均哈希：64 个 8bit 灰度值 → 取平均 → 每位 = 灰度 > 平均 ? 1 : 0，拼成 16 进制字符串 */
 export function grayToHash(gray: number[]): string {
@@ -79,6 +81,7 @@ interface ImageFeatures {
   dHash: string;
   gray16: number[];
   color16: number[];
+  embedding?: number[] | null;
   width: number;
   height: number;
 }
@@ -92,6 +95,7 @@ interface RankedCandidate {
   dHashScore: number;
   colorScore: number;
   textScore: number;
+  embeddingScore: number | null;
   distance: number;
   width?: number;
   height?: number;
@@ -255,6 +259,7 @@ function candidateReason(score: RankedCandidate): string {
   const parts: string[] = [];
   if (score.textScore >= 0.9) parts.push('SKU/文件名命中');
   else if (score.textScore >= 0.65) parts.push('SKU/文件名部分命中');
+  if (score.embeddingScore != null && score.embeddingScore >= 0.72) parts.push('CLIP 语义接近');
   if (score.visualScore >= 0.65) parts.push('视觉特征接近');
   if (score.hashScore >= 0.65) parts.push('结构哈希接近');
   if (score.colorScore >= 0.72) parts.push('颜色接近');
@@ -283,6 +288,7 @@ export class ImageMatchService {
     @InjectModel(ImageIndex.name) private readonly indexModel: Model<ImageIndexDocument>,
     @InjectModel(ImageConfig.name) private readonly cfgModel: Model<ImageConfigDocument>,
     @InjectModel(Order.name) private readonly orderModel: Model<OrderDocument>,
+    private readonly embeddingService: EmbeddingService,
   ) {}
 
   // ---------- 配置 ----------
@@ -470,6 +476,8 @@ export class ImageMatchService {
 
         const buffer = await fs.readFile(file.absPath);
         const features = await imageFeaturesFromBuffer(buffer);
+        // CLIP 语义向量（模型未就绪时返回 null，存空数组不阻塞索引）
+        const embedding = await this.embeddingService.imageEmbedding(buffer);
         await this.indexModel.updateOne(
           { galleryId: cfg.galleryId, relPath: file.relPath },
           {
@@ -481,6 +489,7 @@ export class ImageMatchService {
               dHash: features.dHash,
               gray16: features.gray16,
               color16: features.color16,
+              embedding: embedding || [],
               width: features.width,
               height: features.height,
               size: file.size,
@@ -580,9 +589,21 @@ export class ImageMatchService {
     const grayScore = vectorSimilarity(query.gray16, row.gray16 || []);
     const colorScore = vectorSimilarity(query.color16, row.color16 || []);
     const hashScore = clamp01(hash16Score * 0.65 + hash64Score * 0.35);
-    const visualScore = clamp01(grayScore * 0.36 + hashScore * 0.26 + dHashScore * 0.20 + colorScore * 0.18);
+    // CLIP 语义相似度：模型未就绪/无向量时为 null，走旧特征
+    const embeddingScore =
+      query.embedding && row.embedding && row.embedding.length
+        ? clamp01((cosineSimilarity(query.embedding, row.embedding) + 1) / 2)
+        : null;
+    const legacyVisual = grayScore * 0.36 + hashScore * 0.26 + dHashScore * 0.20 + colorScore * 0.18;
+    const visualScore =
+      embeddingScore != null
+        ? clamp01(embeddingScore * 0.8 + legacyVisual * 0.2)
+        : clamp01(legacyVisual);
     const textScore = textScoreFor(row, order);
-    let score = clamp01(visualScore * 0.72 + textScore * 0.28);
+    let score =
+      embeddingScore != null
+        ? clamp01(visualScore * 0.88 + textScore * 0.12)
+        : clamp01(visualScore * 0.72 + textScore * 0.28);
     if (textScore >= 0.9) score = Math.max(score, clamp01(0.78 + visualScore * 0.18));
     else if (textScore >= 0.65) score = Math.max(score, clamp01(0.68 + visualScore * 0.16));
     const ranked: RankedCandidate = {
@@ -594,6 +615,7 @@ export class ImageMatchService {
       dHashScore: roundScore(dHashScore),
       colorScore: roundScore(colorScore),
       textScore: roundScore(textScore),
+      embeddingScore: embeddingScore != null ? roundScore(embeddingScore) : null,
       distance,
       width: row.width,
       height: row.height,
@@ -604,7 +626,8 @@ export class ImageMatchService {
   }
 
   private async matchLocalFeatures(query: ImageFeatures, cfg: any, order?: any, topK = 5) {
-    const rows = await this.loadCandidateRows(cfg, order);
+    // embedding 语义模式：跳过 SKU 文本预过滤，全库余弦扫描，避免真匹配被 token 排除
+    const rows = await this.loadCandidateRows(cfg, order, !!query.embedding);
     if (!rows.length) return [];
 
     return rows
@@ -613,10 +636,10 @@ export class ImageMatchService {
       .slice(0, topK);
   }
 
-  private async loadCandidateRows(cfg: any, order?: any) {
-    const projection = 'relPath fileName hash hash16 dHash gray16 color16 width height';
+  private async loadCandidateRows(cfg: any, order?: any, preferFullScan = false) {
+    const projection = 'relPath fileName hash hash16 dHash gray16 color16 embedding width height';
     const tokens = candidatePrefilterTokens(order);
-    if (tokens.length) {
+    if (!preferFullScan && tokens.length) {
       const or = tokens.flatMap((token) => {
         const re = new RegExp(escapeRegExp(token), 'i');
         return [{ relPath: re }, { fileName: re }];
@@ -641,7 +664,9 @@ export class ImageMatchService {
     if (!url) throw new BadRequestException('缺少图片 url');
     const cfg = await this.getConfig();
     if (cfg.indexMode === 'local') {
-      const query = await imageFeaturesFromBuffer(await imageBufferFromUrl(url));
+      const buffer = await imageBufferFromUrl(url);
+      const query = await imageFeaturesFromBuffer(buffer);
+      query.embedding = await this.embeddingService.imageEmbedding(buffer);
       const candidates = await this.matchLocalFeatures(query, cfg, null, 5);
       const top = candidates[0] || null;
       return { matched: !!top && top.score >= cfg.autoThreshold, review: !!top, candidate: top, candidates, maxDistance: cfg.maxDistance };
@@ -664,7 +689,9 @@ export class ImageMatchService {
     const cfg = await this.getConfig();
 
     if (cfg.indexMode === 'local') {
-      const query = await imageFeaturesFromBuffer(await imageBufferFromUrl(url));
+      const buffer = await imageBufferFromUrl(url);
+      const query = await imageFeaturesFromBuffer(buffer);
+      query.embedding = await this.embeddingService.imageEmbedding(buffer);
       const candidates = await this.matchLocalFeatures(query, cfg, order, 5);
       const top = candidates[0] || null;
       const gap = top && candidates[1] ? top.score - candidates[1].score : top?.score || 0;
@@ -687,7 +714,7 @@ export class ImageMatchService {
         matchSimilarity: top?.score || null,
         matchCandidates: candidates,
         matchConfidenceGap: roundScore(gap),
-        matchSource: 'local_multi_feature',
+        matchSource: query.embedding ? 'local_clip_multi_feature' : 'local_multi_feature',
         matchedAt: new Date(),
       });
       return {
@@ -741,6 +768,12 @@ export class ImageMatchService {
     const order = await this.orderModel.findById(orderId).lean();
     if (!order) throw new NotFoundException('订单不存在');
     const stored = (order.matchCandidates || []).find((item: any) => item.relPath === relPath);
+    // 数据闭环：确认时未选中的候选 = 难负样本，沉淀供后续 Siamese 微调
+    const negativeSamples = (order.matchCandidates || [])
+      .map((item: any) => item.relPath)
+      .filter((p: string) => p && p !== relPath);
+    const prevNegatives = new Set(order.matchNegativeSamples || []);
+    for (const p of negativeSamples) prevNegatives.add(p);
     await this.updateOrderMatch(orderId, {
       matchStatus: 'matched',
       matchImage: relPath,
@@ -748,6 +781,7 @@ export class ImageMatchService {
       matchConfirmed: true,
       matchConfirmedAt: new Date(),
       matchedAt: new Date(),
+      matchNegativeSamples: [...prevNegatives],
     });
     return { ok: true, orderId, relPath };
   }
@@ -755,12 +789,20 @@ export class ImageMatchService {
   async rejectMatch(orderId: string) {
     const order = await this.orderModel.findById(orderId).lean();
     if (!order) throw new NotFoundException('订单不存在');
+    // 数据闭环：被拒的候选列表 = 难负样本，沉淀供后续 Siamese 微调
+    const rejected = (order.matchCandidates || [])
+      .map((item: any) => item.relPath)
+      .filter((p: string) => p && p !== order.matchImage);
+    if (order.matchImage) rejected.unshift(order.matchImage);
+    const prevRejected = new Set(order.matchRejectedImages || []);
+    for (const p of rejected) prevRejected.add(p);
     await this.updateOrderMatch(orderId, {
       matchStatus: 'pending',
       matchImage: null,
       matchSimilarity: null,
       matchConfirmed: false,
       matchRejectedAt: new Date(),
+      matchRejectedImages: [...prevRejected],
     });
     return { ok: true, orderId };
   }
