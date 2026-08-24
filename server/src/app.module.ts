@@ -40,6 +40,7 @@ import { AuthController } from './auth/auth.controller';
 import { AuthGuard } from './auth/auth.guard';
 import { ProxyModule } from './proxy/proxy.module';
 import { MasterDataImportController } from './master/master-import.controller';
+import { ImageMatchModule } from './image-match/image-match.module';
 
 @Module({
   imports: [
@@ -61,6 +62,7 @@ import { MasterDataImportController } from './master/master-import.controller';
       { name: ShippingTemplateRule.name, schema: ShippingTemplateRuleSchema },
     ]),
     ProxyModule,
+    ImageMatchModule,
   ],
   controllers: [
     OrdersController,

@@ -11,11 +11,191 @@ body {
   background: #f5f6f8;
 }
 
-.login-wrap {
+/* ===== Login Page ===== */
+.login-page {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 100%;
+  height: 100vh;
+  background: #fafafa;
+  padding: 24px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.login-center {
+  width: 100%;
+  max-width: 520px;
+  text-align: center;
+}
+
+/* 品牌 */
+.login-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 32px;
+}
+.login-brand-name {
+  font-size: 16px;
+  font-weight: 600;
+  color: #18181b;
+  letter-spacing: 1px;
+}
+
+/* 标题 */
+.login-title {
+  margin: 0 0 12px;
+  font-size: 36px;
+  font-weight: 800;
+  color: #09090b;
+  letter-spacing: -0.5px;
+}
+.login-desc {
+  margin: 0 0 36px;
+  font-size: 15px;
+  color: #a1a1aa;
+  letter-spacing: 0.5px;
+}
+
+/* 功能卡片 */
+.login-features {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-bottom: 40px;
+}
+.login-feature-card {
+  padding: 20px 16px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid #f0f0f0;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.login-feature-card:hover {
+  border-color: #e4e4e7;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.04);
+}
+.login-feature-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: #f4f4f5;
+  color: #52525b;
+  font-size: 18px;
+  margin-bottom: 12px;
+}
+.login-feature-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #18181b;
+  margin-bottom: 4px;
+}
+.login-feature-desc {
+  font-size: 12px;
+  color: #a1a1aa;
+  line-height: 1.5;
+}
+
+/* 登录卡片 */
+.login-card {
+  background: #fff;
+  border: 1px solid #e8e8e8;
+  border-radius: 14px;
+  padding: 32px 28px 24px;
+  text-align: left;
+}
+
+/* 表单 */
+.login-form .ant-form-item {
+  margin-bottom: 18px;
+}
+.login-form .ant-form-item-label > label {
+  font-size: 13px;
+  font-weight: 500;
+  color: #52525b !important;
+}
+.login-form-row {
+  display: flex;
+  gap: 12px;
+}
+.login-form-row > * {
+  flex: 1;
+}
+.login-form-item-api {
+  flex: 2 !important;
+}
+.login-form .ant-input-affix-wrapper {
+  border-radius: 10px !important;
+  border-color: #e4e4e7 !important;
+  padding: 5px 14px;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.login-form .ant-input-affix-wrapper:hover {
+  border-color: #d4d4d8 !important;
+}
+.login-form .ant-input-affix-wrapper-focused,
+.login-form .ant-input-affix-wrapper:focus {
+  border-color: #18181b !important;
+  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.06) !important;
+}
+.login-form .ant-input {
+  font-size: 14px;
+}
+.login-form .ant-input-prefix {
+  color: #a1a1aa !important;
+  margin-inline-end: 8px;
+}
+.login-form .ant-input-suffix .ant-input-password-icon {
+  color: #a1a1aa !important;
+}
+.login-form .ant-input-suffix .ant-input-password-icon:hover {
+  color: #52525b !important;
+}
+
+/* 登录按钮 */
+.login-btn.ant-btn {
+  height: 44px !important;
+  border-radius: 10px !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+  background: #18181b !important;
+  border: none !important;
+  letter-spacing: 1px;
+  transition: background 0.2s, box-shadow 0.2s, transform 0.15s;
+}
+.login-btn.ant-btn:hover {
+  background: #27272a !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+  transform: translateY(-1px);
+}
+.login-btn.ant-btn:active {
+  background: #3f3f46 !important;
+  transform: translateY(0);
+}
+
+/* 提示 */
+.login-hint {
+  margin: 16px 0 0;
+  text-align: center;
+  font-size: 12px;
+  color: #d4d4d8;
+}
+.login-hint code {
+  background: #f4f4f5;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+/* 底部版权 */
+.login-footer {
+  margin: 32px 0 0;
+  font-size: 12px;
+  color: #d4d4d8;
 }
 
 .raw-json {
@@ -36,6 +216,18 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   vertical-align: bottom;
+}
+
+/* 图片悬停遮罩：只显示眼睛图标，去掉「预览」文字 */
+.ant-image-mask-info {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0;
+  padding: 0 !important;
+}
+.ant-image-mask-info .anticon {
+  font-size: 16px;
 }
 
 /* 订单页：让页面级容器填满 Content 区域 */

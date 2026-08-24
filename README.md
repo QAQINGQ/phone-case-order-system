@@ -22,10 +22,11 @@ phone case/
 │   │   ├── auth/                # JWT + API Key 双模式鉴权
 │   │   ├── orders/              # 订单数据接收/查询/导出/统计
 │   │   ├── sources/             # 采集源管理 + 请求模板
+│   │   ├── image-match/         # 图片匹配（本地图库哈希索引 + 订单匹配）
 │   │   └── common/              # 自适应 JSON 提取、SourceProfile 精确画像、MongoDB 连接管理
 │   └── .env                     # 配置文件
 ├── admin/              # 管理后台（React + Vite + Ant Design）
-│   └── src/pages/      # 登录 / 概览(图表) / 订单列表(动态列) / 采集源配置
+│   └── src/pages/      # 登录 / 概览(图表) / 订单列表(动态列) / 图片匹配 / 采集源配置 / 主数据
 └── README.md           # 本文档
 ```
 
@@ -133,9 +134,25 @@ npm run dev          # 开发模式，自动加载到 Chrome
 | DELETE | `/api/orders/clear?source=` | 清空某源全部数据 |
 | GET | `/api/sources` | 采集源列表 |
 | PUT | `/api/sources/:key` | 更新采集源配置 |
+| GET | `/api/image-match/config` | 图片匹配配置（图库 id / 名称 / 阈值） |
+| PUT | `/api/image-match/config` | 保存图片匹配配置 |
+| POST | `/api/image-match/ingest` | 批量上报图库索引（每图 64 灰度值） |
+| GET | `/api/image-match/stats` | 图库索引统计 |
+| DELETE | `/api/image-match/index` | 清空图库索引 |
+| POST | `/api/image-match/match-url` | 按图片 URL 匹配本地图库 |
+| POST | `/api/image-match/match-order` | 按订单匹配并保存结果 |
 
 ## 注意事项
 
 - 两个目标站点需要**先登录**才能采集，插件的拦截和翻页都依赖浏览器的登录态
 - 主动翻页的随机间隔建议不低于 800ms，避免触发风控
 - 如果后端部署在非 localhost 地址，需要在插件 Options 页面点击「测试连接」授权该域名
+
+## 图片匹配
+
+管理后台「图片匹配」页可以把订单图片匹配到**本机图库文件夹**里的图片：
+
+1. **图库建立**：点击「选择图库文件夹」（需 Chrome / Edge，走 File System Access API）→ 浏览器遍历文件夹内 jpg/png/webp 等图片 → 每张图在前端 canvas 缩成 8×8 灰度 → 仅把 64 字节灰度数据上报后端，建立哈希索引（图片本体不离开本机）
+2. **匹配**：后端下载订单 CDN 图 → 同样算 8×8 平均哈希(aHash) → 与图库索引逐张算汉明距离，距离 ≤ 阈值（默认 10）即命中
+3. **结果**：匹配到的本地图相对路径 + 相似度保存到订单（`matchImage` / `matchStatus` / `matchSimilarity`），列表刷新后保留；本地图由浏览器直接读文件预览
+4. 文件夹句柄会存入 IndexedDB，刷新页面无需重新选择；换文件夹时后端自动重建索引

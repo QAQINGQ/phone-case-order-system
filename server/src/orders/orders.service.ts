@@ -258,6 +258,7 @@ export class OrdersService {
     if (query.status) filter['norm.status'] = query.status;
     if (query.salesSite) filter.salesSite = query.salesSite;
     if (query.workflowStatus) filter.workflowStatus = query.workflowStatus;
+    if (query.matchStatus) filter.matchStatus = query.matchStatus;
     if (query.country) filter['norm.country'] = query.country;
 
     if (query.dateFrom || query.dateTo) {
