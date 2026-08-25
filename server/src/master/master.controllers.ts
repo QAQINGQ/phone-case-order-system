@@ -47,7 +47,16 @@ function materialInitials(name: string): string {
 
 function importedEnabled(value: unknown): boolean {
   const normalized = String(value ?? '').trim().toLowerCase();
-  return !['否', '停用', 'false', '0', 'no'].includes(normalized);
+  return !['否', '停用', '停售', 'false', '0', 'no'].includes(normalized);
+}
+
+function normalizeCompatibleModels(value: unknown, factoryModel = ''): string[] {
+  const values = Array.isArray(value) ? value : [value];
+  const normalizedFactoryModel = String(factoryModel || '').trim().toUpperCase();
+  return [...new Set(values
+    .flatMap((item) => String(item ?? '').split(/[，,、;；/\\|\n\r]+/))
+    .map((item) => item.trim())
+    .filter((item) => item && item.toUpperCase() !== normalizedFactoryModel))];
 }
 
 function normalizedTemplateName(value: unknown): string {
@@ -311,13 +320,204 @@ export class FactoryProductSpecsController {
   ) {}
 
   @Get()
-  list() {
-    return this.model
-      .find()
+  async list(@Query('factoryId') factoryId?: string) {
+    const filter: any = {};
+    if (factoryId) {
+      if (!Types.ObjectId.isValid(factoryId)) throw new BadRequestException('工厂参数无效');
+      filter.factoryId = factoryId;
+    }
+    const rows = await this.model
+      .find(filter)
       .populate('factoryId', 'code name')
       .populate('materialId', 'code name enabled')
       .sort({ createdAt: -1 })
       .lean();
+    return rows.map((row: any) => {
+      const compatibleModels = normalizeCompatibleModels(
+        row.compatibleModels?.length ? row.compatibleModels : row.compatibleModel,
+        row.model,
+      );
+      const platformModels = compatibleModels.length ? compatibleModels : [row.model];
+      return {
+        ...row,
+        compatibleModels,
+        platformModel: platformModels[0],
+        platformModels,
+        pushModel: row.model,
+      };
+    });
+  }
+
+  @Post('import')
+  async importExcel(@Body() body: any) {
+    const fileName = String(body.fileName || '').trim();
+    const base64 = String(body.base64 || '');
+    const selectedFactoryId = String(body.factoryId || '').trim();
+    if (!Types.ObjectId.isValid(selectedFactoryId)) throw new BadRequestException('请选择要导入的工厂');
+    const selectedFactory = await this.factoryModel.findById(selectedFactoryId).lean();
+    if (!selectedFactory) throw new BadRequestException('当前工厂不存在');
+    if (!/\.xlsx?$/i.test(fileName)) throw new BadRequestException('只支持 .xlsx 或 .xls 文件');
+    if (!base64) throw new BadRequestException('导入文件不能为空');
+    if (Buffer.byteLength(base64, 'base64') > 30 * 1024 * 1024) {
+      throw new BadRequestException('导入文件不能超过 30MB');
+    }
+
+    let workbook: XLSX.WorkBook;
+    try {
+      workbook = XLSX.read(Buffer.from(base64, 'base64'), { type: 'buffer' });
+    } catch {
+      throw new BadRequestException('Excel 文件无法读取，请确认文件未损坏');
+    }
+    type ImportRow = {
+      excelRow: number;
+      factoryCode: string;
+      materialCode: string;
+      materialName: string;
+      model: string;
+      compatibleModel: string;
+      compatibleModels: string[];
+      color: string;
+      enabled: boolean;
+      remark: string;
+    };
+    const requiredHeaders = ['工厂编码', '材质编码', '材质名称', '机型', '兼容机型', '颜色', '是否在售', '备注'];
+    const parsedRows: ImportRow[] = [];
+    let skipped = 0;
+    const conflicts: string[] = [];
+    const standardSheet = workbook.Sheets['工厂产品规格'];
+    const standardRows = standardSheet
+      ? XLSX.utils.sheet_to_json<Record<string, unknown>>(standardSheet, { defval: '' })
+      : [];
+    const standardHeaders = standardRows.length ? Object.keys(standardRows[0]) : [];
+    if (requiredHeaders.every((header) => standardHeaders.includes(header))) {
+      standardRows.forEach((row, index) => {
+        const model = String(row['机型'] || '').trim();
+        const compatibleModels = normalizeCompatibleModels(row['兼容机型'], model);
+        parsedRows.push({
+          excelRow: index + 2,
+          factoryCode: String(row['工厂编码'] || '').trim().toUpperCase(),
+          materialCode: String(row['材质编码'] || '').trim().toUpperCase(),
+          materialName: String(row['材质名称'] || '').trim(),
+          model,
+          compatibleModel: compatibleModels.join(','),
+          compatibleModels,
+          color: String(row['颜色'] || '').trim().replace(/\[\d+\]$/, ''),
+          enabled: importedEnabled(row['是否在售']),
+          remark: String(row['备注'] || '').trim(),
+        });
+      });
+    } else {
+      let wideFormatFound = false;
+      for (const sheetName of workbook.SheetNames) {
+        const matrix = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], {
+          header: 1,
+          defval: '',
+          raw: false,
+        });
+        const headerIndex = matrix.slice(0, 20).findIndex((row) => {
+          const cells = row.map((cell) => String(cell || '').replace(/\s/g, ''));
+          return ['站点', '工厂', '材质', '型号'].every((keyword) => cells.some((cell) => cell.includes(keyword)));
+        });
+        if (headerIndex < 0) continue;
+        const headers = matrix[headerIndex].map((cell) => String(cell || '').replace(/\s/g, ''));
+        const findColumn = (keyword: string) => headers.findIndex((header) => header.includes(keyword));
+        const factoryIndex = findColumn('工厂');
+        const materialIndex = findColumn('材质');
+        const modelIndex = headers.findIndex((header) => header.includes('型号') && !header.includes('兼容'));
+        const compatibleModelIndex = findColumn('兼容机型');
+        const colorIndexes = headers
+          .map((header, index) => ({ header, index }))
+          .filter(({ header }) => header.includes('颜色') && !header.includes('开售'))
+          .map(({ index }) => index);
+        if (factoryIndex < 0 || materialIndex < 0 || modelIndex < 0 || !colorIndexes.length) continue;
+        wideFormatFound = true;
+        matrix.slice(headerIndex + 1).forEach((row, rowOffset) => {
+          const excelRow = headerIndex + rowOffset + 2;
+          const factoryCode = String(row[factoryIndex] || '').trim().toUpperCase();
+          const materialName = String(row[materialIndex] || '').trim();
+          const model = String(row[modelIndex] || '').trim();
+          const compatibleModels = compatibleModelIndex >= 0
+            ? normalizeCompatibleModels(row[compatibleModelIndex], model)
+            : [];
+          const colors = colorIndexes
+            .map((index) => String(row[index] || '').trim().replace(/\[\d+\]$/, ''))
+            .filter(Boolean);
+          if (!factoryCode && !materialName && !model && !colors.length) return;
+          if (!colors.length) {
+            skipped += 1;
+            conflicts.push(`第 ${excelRow} 行：至少填写一个颜色，已跳过`);
+            return;
+          }
+          colors.forEach((color) => parsedRows.push({
+            excelRow,
+            factoryCode,
+            materialCode: '',
+            materialName,
+            model,
+            compatibleModel: compatibleModels.join(','),
+            compatibleModels,
+            color,
+            enabled: true,
+            remark: '',
+          }));
+        });
+        break;
+      }
+      if (!wideFormatFound) {
+        throw new BadRequestException('无法识别 Excel 格式，请使用下载的宽表模板：站点、工厂ID、材质、型号、兼容机型、颜色1…颜色N');
+      }
+    }
+
+    let created = 0;
+    let updated = 0;
+    const seen = new Set<string>();
+    for (const row of parsedRows) {
+      const { excelRow, factoryCode, materialCode, materialName, model, compatibleModel, compatibleModels, color, enabled, remark } = row;
+      if (!factoryCode || (!materialCode && !materialName) || !model || !color) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：工厂编码、材质编码/名称、机型和颜色不能为空，已跳过`);
+        continue;
+      }
+
+      if (factoryCode !== selectedFactory.code) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：工厂编码“${factoryCode}”与当前 Tab 工厂“${selectedFactory.code}”不一致`);
+        continue;
+      }
+
+      const factory = selectedFactory;
+      const material = await this.materialModel.findOne(materialCode ? { code: materialCode } : { name: materialName }).lean();
+      if (!material) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：材质“${materialCode || materialName}”不存在，请先导入材质编码`);
+        continue;
+      }
+      if (materialCode && materialName && material.name !== materialName) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：材质编码“${materialCode}”对应名称为“${material.name}”，与文件不一致`);
+        continue;
+      }
+
+      const key = [factory._id, material._id, model, color].join('|');
+      if (seen.has(key)) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：相同的工厂、材质、机型、颜色在文件中重复，已跳过`);
+        continue;
+      }
+      seen.add(key);
+      const filter = { factoryId: factory._id, materialId: material._id, model, color };
+      const values = { compatibleModel, compatibleModels, enabled, remark };
+      const existing = await this.model.findOne(filter);
+      if (existing) {
+        existing.set(values);
+        await existing.save();
+        updated += 1;
+      } else {
+        await this.model.create({ ...filter, ...values });
+        created += 1;
+      }
+    }
+    return { ok: true, fileName, created, updated, skipped, conflicts };
   }
 
   private async validate(body: any, excludeId?: string) {
@@ -331,6 +531,8 @@ export class FactoryProductSpecsController {
     if (!factory) throw new BadRequestException('工厂不存在');
     if (!material) throw new BadRequestException('材质不存在');
     const model = String(body.model || '').trim();
+    const compatibleModels = normalizeCompatibleModels(body.compatibleModels ?? body.compatibleModel, model);
+    const compatibleModel = compatibleModels.join(',');
     const color = String(body.color || '').trim().replace(/\[\d+\]$/, '');
     if (!model || !color) throw new BadRequestException('机型和颜色不能为空');
     const filter: any = { factoryId: body.factoryId, materialId: body.materialId, model, color };
@@ -338,7 +540,9 @@ export class FactoryProductSpecsController {
     if (await this.model.exists(filter)) {
       throw new ConflictException('相同的工厂、材质、机型、颜色组合已存在');
     }
-    return { ...body, model, color };
+    const values = { ...body, model, compatibleModel, compatibleModels, color };
+    delete values.factorySku;
+    return values;
   }
 
   @Post()

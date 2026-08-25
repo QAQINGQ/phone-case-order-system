@@ -106,11 +106,16 @@ export class FactoryProductSpec {
   @Prop({ required: true, trim: true, index: true })
   model: string;
 
+  /** 兼容旧数据：单个/分隔字符串形式的兼容机型 */
+  @Prop({ default: '', trim: true })
+  compatibleModel: string;
+
+  /** 电商平台展示/订单传入的多个兼容机型；工厂实际接收的仍是 model */
+  @Prop({ type: [String], default: [], index: true })
+  compatibleModels: string[];
+
   @Prop({ required: true, trim: true, index: true })
   color: string;
-
-  @Prop({ default: '' })
-  factorySku: string;
 
   @Prop({ default: true })
   enabled: boolean;

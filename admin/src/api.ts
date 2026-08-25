@@ -196,7 +196,23 @@ export const api = {
     salesSites: crudApi('/api/sales-sites'),
     factories: crudApi('/api/factories'),
     materials: crudApi('/api/materials'),
-    factoryProductSpecs: crudApi('/api/factory-product-specs'),
+    factoryProductSpecs: {
+      list: (factoryId?: string) => http.get('/api/factory-product-specs', { params: { factoryId } }).then((r) => r.data),
+      create: (body: any) => http.post('/api/factory-product-specs', body).then((r) => r.data),
+      update: (id: string, body: any) => http.put(`/api/factory-product-specs/${id}`, body).then((r) => r.data),
+      remove: (id: string) => http.delete(`/api/factory-product-specs/${id}`).then((r) => r.data),
+    },
+    importFactoryProductSpecs: (factoryId: string, fileName: string, base64: string) =>
+      http.post('/api/factory-product-specs/import', { factoryId, fileName, base64 }, { timeout: 10 * 60_000 }).then((r) => r.data),
+    downloadFactoryProductSpecTemplate: async () => {
+      const anchor = document.createElement('a');
+      const base = import.meta.env.BASE_URL || '/';
+      anchor.href = `${base}factory-product-spec-import-template.xlsx`;
+      anchor.download = '工厂产品规格导入模板.xlsx';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    },
     shippingTemplateRules: crudApi('/api/shipping-template-rules'),
     shippingTemplateNameSimilarity: (name: string, excludeId?: string) =>
       http.get('/api/shipping-template-rules/name-similarity', { params: { name, excludeId } }).then((r) => r.data),

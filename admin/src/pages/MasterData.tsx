@@ -193,43 +193,167 @@ function SiteFactoryTab({ onImport }: { onImport: () => void }) {
 function ProductSpecTab() {
   const [factories, setFactories] = useState<any[]>([]);
   const [materials, setMaterials] = useState<any[]>([]);
+  const [activeFactoryId, setActiveFactoryId] = useState('');
+  const [importOpen, setImportOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<any>(null);
+  const [dataVersion, setDataVersion] = useState(0);
   useEffect(() => {
     Promise.all([api.master.factories.list(), api.master.materials.list()]).then(([f, m]) => {
       setFactories(f); setMaterials(m);
+      setActiveFactoryId((current) => current || f[0]?._id || '');
     });
   }, []);
+  const activeFactory = factories.find((factory) => factory._id === activeFactoryId);
+  const scopedApi = useMemo(() => ({
+    list: () => api.master.factoryProductSpecs.list(activeFactoryId),
+    create: (body: any) => api.master.factoryProductSpecs.create({ ...body, factoryId: activeFactoryId }),
+    update: (id: string, body: any) => api.master.factoryProductSpecs.update(id, { ...body, factoryId: activeFactoryId }),
+    remove: (id: string) => api.master.factoryProductSpecs.remove(id),
+  }), [activeFactoryId]);
   const columns: ColumnsType<any> = [
-    { title: '工厂', dataIndex: 'factoryId', width: 190, render: (v) => v ? `${v.code} · ${v.name}` : '-' },
     { title: '材质编码', dataIndex: 'materialId', width: 130, render: (v) => v?.code || '-' },
     { title: '材质名称', dataIndex: 'materialId', width: 200, render: (v) => v?.name || '-' },
     { title: '机型', dataIndex: 'model', width: 180 },
+    {
+      title: '兼容机型', dataIndex: 'compatibleModels', width: 240,
+      render: (values, row) => values?.length
+        ? <Space size={[0, 4]} wrap>{values.map((value: string) => <Tag key={value} color="purple">{value}</Tag>)}</Space>
+        : <Typography.Text type="secondary">同 {row.model}</Typography.Text>,
+    },
     { title: '颜色', dataIndex: 'color', width: 130, render: (v) => <Tag color="blue">{v}</Tag> },
-    { title: '工厂货号', dataIndex: 'factorySku', width: 150 },
-    { title: '状态', dataIndex: 'enabled', width: 90, render: (v) => <EnabledTag value={v !== false} /> },
+    { title: '是否在售', dataIndex: 'enabled', width: 100, render: (v) => <Tag color={v !== false ? 'green' : 'default'}>{v !== false ? '在售' : '停售'}</Tag> },
     { title: '备注', dataIndex: 'remark', width: 220, ellipsis: true },
   ];
+
+  const importExcel = async (file: File) => {
+    if (file.size > 30 * 1024 * 1024) {
+      message.error('导入文件不能超过 30MB');
+      return;
+    }
+    try {
+      setImporting(true);
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const result = await api.master.importFactoryProductSpecs(activeFactoryId, file.name, base64);
+      setImportOpen(false);
+      setImportResult(result);
+      setDataVersion((value) => value + 1);
+      message.success('工厂产品规格导入完成');
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const downloadTemplate = async () => {
+    try {
+      await api.master.downloadFactoryProductSpecTemplate();
+      message.success('模板已下载');
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
   return <>
-    <Alert type="info" showIcon style={{ marginBottom: 12 }} message="一条记录代表工厂可生产的一个“材质 + 机型 + 颜色”组合；颜色末尾的 [0] 保存时会自动清理。" />
-    <CrudShell
-      api={api.master.factoryProductSpecs}
+    <Alert type="info" showIcon style={{ marginBottom: 12 }} message="机型是工厂实际接收的型号；兼容机型可以填写多个电商平台链接及订单型号。例如机型 IP7，兼容机型填写 IP8、IP8G，这两个平台型号的订单最终都按 IP7 推送给工厂。" />
+    <Tabs
+      size="small"
+      activeKey={activeFactoryId}
+      onChange={setActiveFactoryId}
+      items={factories.map((factory) => ({ key: factory._id, label: `${factory.code} · ${factory.name}` }))}
+      style={{ marginBottom: 8 }}
+    />
+    {activeFactoryId && <CrudShell
+      key={`${activeFactoryId}-${dataVersion}`}
+      api={scopedApi}
       columns={columns}
       addText="新增产品规格"
-      mapEditing={(r) => ({ ...r, factoryId: r.factoryId?._id, materialId: r.materialId?._id })}
-      emptyForm={() => ({ factoryId: null, materialId: null, model: '', color: '', factorySku: '', enabled: true, remark: '' })}
+      extraActions={<Button icon={<FileExcelOutlined />} onClick={() => setImportOpen(true)}>Excel 导入</Button>}
+      mapEditing={(r) => ({ ...r, factoryId: activeFactoryId, materialId: r.materialId?._id, compatibleModels: r.compatibleModels || [] })}
+      emptyForm={() => ({ factoryId: activeFactoryId, materialId: null, model: '', compatibleModels: [], color: '', enabled: true, remark: '' })}
       renderForm={() => <>
-        <Form.Item name="factoryId" label="工厂" rules={[{ required: true }]}>
-          <Select showSearch optionFilterProp="label" options={factories.map((f) => ({ value: f._id, label: `${f.code} · ${f.name}` }))} />
-        </Form.Item>
+        <Alert type="info" showIcon style={{ marginBottom: 16 }} message={`当前工厂：${activeFactory?.code || ''} · ${activeFactory?.name || ''}`} />
         <Form.Item name="materialId" label="材质" rules={[{ required: true }]}>
           <Select showSearch optionFilterProp="label" options={materials.filter((m) => m.enabled !== false).map((m) => ({ value: m._id, label: `${m.code} · ${m.name}` }))} />
         </Form.Item>
         <Form.Item name="model" label="机型" rules={[{ required: true }]}><Input placeholder="如 苹果13PROMAX" /></Form.Item>
+        <Form.Item
+          name="compatibleModels"
+          label="兼容机型"
+          extra="可填写多个电商平台上架及订单机型；订单匹配其中任意一个后，推送给工厂时使用上方的“机型”"
+        >
+          <Select mode="tags" tokenSeparators={[',', '，', '、', ';', '；', '/', '\n']} placeholder="输入后按回车，如 IP8、IP8G" open={false} />
+        </Form.Item>
         <Form.Item name="color" label="颜色" rules={[{ required: true }]}><Input placeholder="如 黑色" /></Form.Item>
-        <Form.Item name="factorySku" label="工厂货号"><Input /></Form.Item>
-        <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
+        <Form.Item name="enabled" label="是否在售" valuePropName="checked"><Switch checkedChildren="在售" unCheckedChildren="停售" /></Form.Item>
         <Form.Item name="remark" label="生产备注"><Input.TextArea rows={2} /></Form.Item>
       </>}
-    />
+    />}
+    <Modal
+      title={`导入工厂产品规格${activeFactory ? ` · ${activeFactory.name}` : ''}`}
+      open={importOpen}
+      onCancel={() => !importing && setImportOpen(false)}
+      footer={null}
+      width={700}
+      maskClosable={!importing}
+      closable={!importing}
+    >
+      <Typography.Title level={5}>导入注意事项</Typography.Title>
+      <ul style={{ paddingLeft: 22, lineHeight: 1.9, color: 'rgba(0,0,0,0.65)' }}>
+        <li>支持 .xlsx 和 .xls，文件大小不能超过 30MB。</li>
+        <li>宽表字段为“站点、工厂ID、材质、型号、兼容机型、颜色1…颜色N”，每个非空颜色会展开成一条产品规格。</li>
+        <li>本次只导入当前工厂 Tab 的数据，表中的工厂ID必须为“{activeFactory?.code || '-'}”；站点仅作业务信息展示，不参与产品规格匹配。</li>
+        <li>材质名称必须已在“材质编码”Tab 中存在；颜色后的“[0]”会自动移除。</li>
+        <li>兼容机型支持填写多个，请使用逗号、顿号、斜杠、分号或换行分隔；是否在售默认“在售”。</li>
+        <li>相同“工厂 + 材质 + 机型 + 颜色”的已有数据会更新，不会重复新增。</li>
+      </ul>
+      <div style={{ background: '#f5f7fa', borderRadius: 8, padding: 16, marginTop: 16 }}>
+        <Typography.Text strong>第一次导入？</Typography.Text>
+        <Typography.Paragraph type="secondary" style={{ margin: '6px 0 12px' }}>
+          请先下载工厂产品规格导入模板，按照示例填写后再选择文件。
+        </Typography.Paragraph>
+        <Button icon={<DownloadOutlined />} onClick={downloadTemplate}>下载导入模板</Button>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 24 }}>
+        <Button disabled={importing} onClick={() => setImportOpen(false)}>取消</Button>
+        <Upload
+          accept=".xlsx,.xls"
+          showUploadList={false}
+          disabled={importing}
+          beforeUpload={(file) => {
+            void importExcel(file as File);
+            return Upload.LIST_IGNORE;
+          }}
+        >
+          <Button type="primary" icon={<UploadOutlined />} loading={importing}>选择文件并导入</Button>
+        </Upload>
+      </div>
+    </Modal>
+    <Modal
+      title="工厂产品规格导入结果"
+      open={!!importResult}
+      onCancel={() => setImportResult(null)}
+      footer={<Button type="primary" onClick={() => setImportResult(null)}>知道了</Button>}
+    >
+      {importResult && <Space direction="vertical" size={8} style={{ width: '100%' }}>
+        <Typography.Text>文件：{importResult.fileName}</Typography.Text>
+        <Typography.Text>新增：{importResult.created} 条</Typography.Text>
+        <Typography.Text>更新：{importResult.updated} 条</Typography.Text>
+        <Typography.Text>跳过：{importResult.skipped} 条</Typography.Text>
+        {!!importResult.conflicts?.length && <Alert
+          type="warning"
+          showIcon
+          message={`发现 ${importResult.conflicts.length} 项冲突或提示`}
+          description={<div style={{ maxHeight: 220, overflow: 'auto' }}>{importResult.conflicts.map((item: string, index: number) => <div key={index}>• {item}</div>)}</div>}
+        />}
+      </Space>}
+    </Modal>
   </>;
 }
 
