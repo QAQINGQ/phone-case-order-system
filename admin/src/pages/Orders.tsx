@@ -7,6 +7,7 @@ import {
   Drawer,
   Image,
   Input,
+  Modal,
   Pagination,
   Popconfirm,
   Select,
@@ -128,6 +129,34 @@ function readCell(row: OrderRow, colKey: string): any {
   return readPath(row.raw, colKey.slice(4));
 }
 
+function fuzzyOptionFilter(input: string, option?: { label?: unknown }): boolean {
+  return String(option?.label ?? '').toLocaleLowerCase().includes(input.trim().toLocaleLowerCase());
+}
+
+/**
+ * 面单规则允许同一模板名服务多个国家/仓库；但 Select 的 value 必须唯一，
+ * 否则虚拟滚动会复用重复 value 的行，出现“滚动条在动、选项内容不变”。
+ */
+function uniqueShippingTemplateOptions(templates: any[]) {
+  const groups = new Map<string, Set<string>>();
+  templates
+    .filter((item) => item.enabled !== false && item.templateName)
+    .forEach((item) => {
+      const name = String(item.templateName).trim();
+      const scope = [item.platform || '全部平台', item.site || '全部站点', item.countryName || item.countryCode || '全部国家']
+        .filter(Boolean)
+        .join(' · ');
+      const scopes = groups.get(name) || new Set<string>();
+      scopes.add(scope);
+      groups.set(name, scopes);
+    });
+  return [...groups.entries()].map(([value, scopes]) => {
+    const labels = [...scopes];
+    const summary = labels.length > 2 ? `${labels.slice(0, 2).join(' / ')} 等 ${labels.length} 个规则` : labels.join(' / ');
+    return { value, label: `${value} · ${summary}` };
+  });
+}
+
 export default function Orders() {
   const [sources, setSources] = useState<string[]>([]);
   const [source, setSource] = useState<string>('');
@@ -152,6 +181,14 @@ export default function Orders() {
 
   const [facets, setFacets] = useState<FacetResp | null>(null);
   const [detail, setDetail] = useState<OrderRow | null>(null);
+  const [encodeParts, setEncodeParts] = useState<Record<string, string>>({});
+  const [quickEncodeRow, setQuickEncodeRow] = useState<OrderRow | null>(null);
+  const [quickEncodeParts, setQuickEncodeParts] = useState<Record<string, string>>({});
+  const [quickEncodeOptions, setQuickEncodeOptions] = useState<{ materials: any[]; specs: any[]; templates: any[] }>({ materials: [], specs: [], templates: [] });
+  const [quickOptionsLoading, setQuickOptionsLoading] = useState(false);
+  const [inlineEncodeEdit, setInlineEncodeEdit] = useState<{ orderId: string; key: string } | null>(null);
+  const [encoding, setEncoding] = useState(false);
+  const [batchEncoding, setBatchEncoding] = useState(false);
   const [exportMode, setExportMode] = useState<'order' | 'item'>('order');
 
   // 让表格铺满可视高度：测量表格宿主容器的实际渲染高度（用普通 div flex 布局，避免 AntD Card 内部高度链断裂）
@@ -300,6 +337,236 @@ export default function Orders() {
     }
   };
 
+  const applyEncodeResult = (orderId: string, result: any) => {
+    const patch = { encode: result.encode, encodeParts: result.parts, encodeStatus: result.encode ? 'encoded' : 'unencoded' };
+    setRows((prev) => prev.map((row) => row._id === orderId
+      ? { ...row, ...patch, ...(result.encodeMatch ? { encodeMatch: result.encodeMatch } : {}) }
+      : row));
+    setDetail((current) => current && current._id === orderId ? { ...current, ...patch, ...(result.encodeMatch ? { encodeMatch: result.encodeMatch } : {}) } : current);
+    if (detail?._id === orderId) setEncodeParts(result.parts || {});
+  };
+
+  const autoEncode = async (row: OrderRow) => {
+    try {
+      setEncoding(true);
+      const result = await api.autoEncode(row._id);
+      applyEncodeResult(row._id, result);
+      message.success(result.encode ? '编码已自动匹配' : '未匹配到可用的编码信息');
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '编码匹配失败');
+    } finally {
+      setEncoding(false);
+    }
+  };
+
+  const batchAutoEncode = async () => {
+    try {
+      setBatchEncoding(true);
+      const result = await api.batchAutoEncode({
+        source: source || undefined,
+        keyword: keyword || undefined,
+        status: status || undefined,
+        salesSite: salesSite || undefined,
+        workflowStatus: workflowStatus || undefined,
+        country: country || undefined,
+        dateFrom: range?.[0] ? range[0].startOf('day').toISOString() : undefined,
+        dateTo: range?.[1] ? range[1].endOf('day').toISOString() : undefined,
+        page,
+        pageSize,
+      });
+      message.success(`批量匹配完成：共 ${result.total} 条，已生成 ${result.encoded} 条，未完整匹配 ${result.unencoded} 条${result.failed ? `，失败 ${result.failed} 条` : ''}`);
+      load();
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '批量自动匹配失败');
+    } finally {
+      setBatchEncoding(false);
+    }
+  };
+
+  const openDetail = async (row: OrderRow) => {
+    setDetail(row);
+    setEncodeParts({ factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}) });
+    setQuickOptionsLoading(true);
+    try {
+      const factoryId = row.encodeMatch?.site?.factoryId;
+      const [materials, templates, specs] = await Promise.all([
+        api.master.materials.list(),
+        api.master.shippingTemplateRules.list(),
+        factoryId ? api.master.factoryProductSpecs.list(factoryId) : Promise.resolve([]),
+      ]);
+      setQuickEncodeOptions({ materials, templates, specs });
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '编码下拉选项加载失败，可直接手工输入');
+    } finally {
+      setQuickOptionsLoading(false);
+    }
+  };
+
+  const saveEncode = async () => {
+    if (!detail) return;
+    try {
+      setEncoding(true);
+      const result = await api.updateEncode(detail._id, encodeParts);
+      applyEncodeResult(detail._id, result);
+      message.success('编码已保存');
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '编码保存失败');
+    } finally {
+      setEncoding(false);
+    }
+  };
+
+  const openQuickEncode = async (row: OrderRow) => {
+    setQuickEncodeRow(row);
+    setQuickEncodeParts({ factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}) });
+    setQuickEncodeOptions({ materials: [], specs: [], templates: [] });
+    setQuickOptionsLoading(true);
+    try {
+      const factoryId = row.encodeMatch?.site?.factoryId;
+      const [materials, templates, specs] = await Promise.all([
+        api.master.materials.list(),
+        api.master.shippingTemplateRules.list(),
+        factoryId ? api.master.factoryProductSpecs.list(factoryId) : Promise.resolve([]),
+      ]);
+      setQuickEncodeOptions({ materials, templates, specs });
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '可选项加载失败，仍可直接填写后保存');
+    } finally {
+      setQuickOptionsLoading(false);
+    }
+  };
+
+  const saveQuickEncode = async () => {
+    if (!quickEncodeRow) return;
+    try {
+      setEncoding(true);
+      const result = await api.updateEncode(quickEncodeRow._id, quickEncodeParts);
+      applyEncodeResult(quickEncodeRow._id, result);
+      setQuickEncodeRow(null);
+      message.success('编码已保存');
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '编码保存失败');
+    } finally {
+      setEncoding(false);
+    }
+  };
+
+  const openInlineEncodeEdit = async (row: OrderRow, key: string) => {
+    setInlineEncodeEdit({ orderId: row._id, key });
+    setQuickOptionsLoading(true);
+    try {
+      const factoryId = row.encodeMatch?.site?.factoryId;
+      const [materials, templates, specs] = await Promise.all([
+        api.master.materials.list(),
+        api.master.shippingTemplateRules.list(),
+        factoryId ? api.master.factoryProductSpecs.list(factoryId) : Promise.resolve([]),
+      ]);
+      setQuickEncodeOptions({ materials, templates, specs });
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '可选项加载失败');
+    } finally {
+      setQuickOptionsLoading(false);
+    }
+  };
+
+  const saveInlineEncodePart = async (row: OrderRow, key: string, value: string) => {
+    const parts = { factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}), [key]: value };
+    try {
+      setEncoding(true);
+      const result = await api.updateEncode(row._id, parts);
+      applyEncodeResult(row._id, result);
+      message.success('该段编码已保存');
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '编码保存失败');
+    } finally {
+      setEncoding(false);
+      setInlineEncodeEdit(null);
+    }
+  };
+
+  const learnCompatibleModelForRow = async (row: OrderRow) => {
+    const parts = { factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}) };
+    if (!parts.material || !parts.model) {
+      message.warning('请先完成材质和工厂机型的确认，再维护兼容机型');
+      return;
+    }
+    try {
+      setEncoding(true);
+      const result = await api.updateEncode(row._id, parts, true);
+      applyEncodeResult(row._id, result);
+      const learned = result.compatibilityLearning;
+      message.success(learned?.added ? `已将「${learned.originalModel}」写入 ${learned.added} 条产品规格的兼容机型` : learned?.reason || '兼容机型已存在，无需重复维护');
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '兼容机型维护失败');
+    } finally {
+      setEncoding(false);
+    }
+  };
+
+  const detailEncodeOptions = (key: string) => {
+    if (key === 'material') return quickEncodeOptions.materials.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }));
+    if (key === 'model') return [...new Set(quickEncodeOptions.specs.map((item) => item.model).filter(Boolean))].map((item) => ({ value: item, label: item }));
+    if (key === 'color') return [...new Set(quickEncodeOptions.specs.map((item) => item.color).filter(Boolean))].map((item) => ({ value: item, label: item }));
+    return uniqueShippingTemplateOptions(quickEncodeOptions.templates);
+  };
+
+  const renderInlineEncodePart = (row: OrderRow, key: string, label: string) => {
+    const value = row.encodeParts?.[key as keyof NonNullable<OrderRow['encodeParts']>] || '';
+    const editing = inlineEncodeEdit?.orderId === row._id && inlineEncodeEdit.key === key;
+    if (!editing) {
+      return (
+        <Tooltip title={`${label}：${value || '未填写'}（点击修改）`}>
+          <Tag
+            color={value ? 'blue' : 'default'}
+            style={{ cursor: 'pointer', maxWidth: 125, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginInlineEnd: 0 }}
+            onClick={() => openInlineEncodeEdit(row, key)}
+          >
+            {value || label}
+          </Tag>
+        </Tooltip>
+      );
+    }
+
+    if (key === 'imageFileName' || key === 'factoryCode') {
+      return (
+        <Input
+          autoFocus
+          size="small"
+          defaultValue={value}
+          style={{ width: 210 }}
+          placeholder={key === 'factoryCode' ? '输入工厂编码' : '输入图片文件名'}
+          onPressEnter={(event) => saveInlineEncodePart(row, key, event.currentTarget.value)}
+          onBlur={(event) => saveInlineEncodePart(row, key, event.currentTarget.value)}
+        />
+      );
+    }
+
+    const options = key === 'material'
+      ? quickEncodeOptions.materials.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }))
+      : key === 'model'
+        ? [...new Set(quickEncodeOptions.specs.map((item) => item.model).filter(Boolean))].map((item) => ({ value: item, label: item }))
+        : key === 'color'
+          ? [...new Set(quickEncodeOptions.specs.map((item) => item.color).filter(Boolean))].map((item) => ({ value: item, label: item }))
+          : uniqueShippingTemplateOptions(quickEncodeOptions.templates);
+    return (
+      <Select
+        autoFocus
+        showSearch
+        open
+        allowClear
+        size="small"
+        loading={quickOptionsLoading}
+        value={value || undefined}
+        placeholder={`搜索${label}`}
+        options={options}
+        filterOption={fuzzyOptionFilter}
+        style={{ width: 210 }}
+        onChange={(next) => saveInlineEncodePart(row, key, next || '')}
+        onBlur={() => !quickOptionsLoading && setInlineEncodeEdit(null)}
+      />
+    );
+  };
+
   const colMetaMap = useMemo(() => {
     const map = new Map<string, ColumnMeta>();
     map.set(COL_SOURCE, { key: COL_SOURCE, label: '来源', kind: 'special' });
@@ -409,6 +676,48 @@ export default function Orders() {
 
     const tail: ColumnsType<OrderRow> = [
       {
+        title: '编码',
+        key: 'encode',
+        width: 420,
+        render: (_: any, row: OrderRow) => (
+          <Space size={[3, 4]} wrap>
+            {row.source === 'obrase' && renderInlineEncodePart(row, 'factoryCode', '工厂编码')}
+            {renderInlineEncodePart(row, 'material', '材质')}
+            {renderInlineEncodePart(row, 'model', '机型')}
+            {renderInlineEncodePart(row, 'color', '颜色')}
+            {renderInlineEncodePart(row, 'imageFileName', '图片文件')}
+          </Space>
+        ),
+      },
+      {
+        title: '兼容机型',
+        key: 'learnCompatibleModel',
+        width: 118,
+        render: (_: any, row: OrderRow) => (
+          <Popconfirm
+            title="将订单原始机型写入当前工厂机型的兼容机型？"
+            description={`原始机型：${row.encodeMatch?.source?.modelCode || '未识别'}；会同步当前工厂、材质、机型下的所有颜色规格。`}
+            okText="确认维护"
+            cancelText="取消"
+            onConfirm={() => learnCompatibleModelForRow(row)}
+          >
+            <Button size="small" type="link" disabled={!row.encodeParts?.material || !row.encodeParts?.model}>
+              维护兼容
+            </Button>
+          </Popconfirm>
+        ),
+      },
+      {
+        title: '面单模板',
+        key: 'shippingTemplate',
+        width: 210,
+        render: (_: any, row: OrderRow) => (
+          <Space size={[3, 4]} wrap>
+            {renderInlineEncodePart(row, 'shippingTemplate', '面单模板')}
+          </Space>
+        ),
+      },
+      {
         title: '操作',
         key: 'action',
         width: 230,
@@ -430,7 +739,10 @@ export default function Orders() {
                   options={next.map((s) => ({ value: s, label: WORKFLOW_LABELS[s] }))}
                 />
               )}
-              <Button size="small" type="link" onClick={() => setDetail(row)}>
+              <Button size="small" type="link" loading={encoding} onClick={() => autoEncode(row)}>
+                自动匹配
+              </Button>
+              <Button size="small" type="link" onClick={() => openDetail(row)}>
                 详情
               </Button>
               <Popconfirm
@@ -452,7 +764,7 @@ export default function Orders() {
     ];
 
     return [imageCol, ...dynamic, ...tail];
-  }, [visibleKeys, colMetaMap, load]);
+  }, [visibleKeys, colMetaMap, load, encoding, detail, inlineEncodeEdit, quickEncodeOptions, quickOptionsLoading]);
 
   const [dragIdx, setDragIdx] = useState<number | null>(null);
 
@@ -498,7 +810,16 @@ export default function Orders() {
   ];
 
   return (
-    <div className="orders-page" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+    <div
+      className="orders-page"
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        // Header 64px + Content 上下内边距 40px，显式占满余下视口，避免百分比高度在路由容器中塌缩。
+        height: 'calc(100vh - 104px)',
+        minHeight: 520,
+      }}
+    >
     <div
       style={{
         display: 'flex',
@@ -543,6 +864,13 @@ export default function Orders() {
             列配置（{visibleKeys.length}）
           </Button>
           <Button icon={<ReloadOutlined />} onClick={load} />
+          <Popconfirm
+            title="批量自动匹配五段编码？"
+            description={`仅处理当前第 ${page} 页的 ${pageSize} 条订单。`}
+            onConfirm={batchAutoEncode}
+          >
+            <Button type="primary" loading={batchEncoding}>批量自动匹配</Button>
+          </Popconfirm>
           <Popconfirm
             title="用当前字段画像重算历史数据？"
             description="修正图片地址、标准化字段等，无需重新采集"
@@ -862,6 +1190,88 @@ export default function Orders() {
         </div>
       </Drawer>
 
+      <Modal
+        title="编辑五段编码"
+        open={!!quickEncodeRow}
+        onCancel={() => setQuickEncodeRow(null)}
+        onOk={saveQuickEncode}
+        confirmLoading={encoding}
+        okText="保存"
+        width={640}
+        destroyOnClose
+      >
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
+          输入关键字即可在主数据中模糊筛选；机型与颜色范围会优先限定在该订单匹配的工厂。
+        </Typography.Paragraph>
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <label>
+            <Typography.Text strong>第一段 · 材质</Typography.Text>
+            <Select
+              showSearch
+              allowClear
+              loading={quickOptionsLoading}
+              placeholder="搜索材质名称或编码"
+              value={quickEncodeParts.material || undefined}
+              onChange={(value) => setQuickEncodeParts((parts) => ({ ...parts, material: value || '' }))}
+              options={quickEncodeOptions.materials.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }))}
+              filterOption={fuzzyOptionFilter}
+              style={{ width: '100%', marginTop: 6 }}
+            />
+          </label>
+          <label>
+            <Typography.Text strong>第二段 · 工厂机型</Typography.Text>
+            <Select
+              showSearch
+              allowClear
+              loading={quickOptionsLoading}
+              placeholder="搜索机型或兼容机型"
+              value={quickEncodeParts.model || undefined}
+              onChange={(value) => setQuickEncodeParts((parts) => ({ ...parts, model: value || '' }))}
+              options={[...new Set(quickEncodeOptions.specs.map((item) => item.model).filter(Boolean))].map((value) => ({ value, label: value }))}
+              filterOption={fuzzyOptionFilter}
+              style={{ width: '100%', marginTop: 6 }}
+            />
+          </label>
+          <label>
+            <Typography.Text strong>第三段 · 颜色</Typography.Text>
+            <Select
+              showSearch
+              allowClear
+              loading={quickOptionsLoading}
+              placeholder="搜索颜色"
+              value={quickEncodeParts.color || undefined}
+              onChange={(value) => setQuickEncodeParts((parts) => ({ ...parts, color: value || '' }))}
+              options={[...new Set(quickEncodeOptions.specs.map((item) => item.color).filter(Boolean))].map((value) => ({ value, label: value }))}
+              filterOption={fuzzyOptionFilter}
+              style={{ width: '100%', marginTop: 6 }}
+            />
+          </label>
+          <label>
+            <Typography.Text strong>第四段 · 匹配图片文件名</Typography.Text>
+            <Input
+              value={quickEncodeParts.imageFileName || ''}
+              onChange={(event) => setQuickEncodeParts((parts) => ({ ...parts, imageFileName: event.target.value }))}
+              placeholder="可直接填写或粘贴文件名"
+              style={{ marginTop: 6 }}
+            />
+          </label>
+          <label>
+            <Typography.Text strong>第五段 · 面单模板</Typography.Text>
+            <Select
+              showSearch
+              allowClear
+              loading={quickOptionsLoading}
+              placeholder="搜索面单模板、平台或站点"
+              value={quickEncodeParts.shippingTemplate || undefined}
+              onChange={(value) => setQuickEncodeParts((parts) => ({ ...parts, shippingTemplate: value || '' }))}
+              options={uniqueShippingTemplateOptions(quickEncodeOptions.templates)}
+              filterOption={fuzzyOptionFilter}
+              style={{ width: '100%', marginTop: 6 }}
+            />
+          </label>
+        </Space>
+      </Modal>
+
       <Drawer
         title={detail ? `订单详情 ${detail.norm?.orderNo || detail.orderNo || ''}` : '订单详情'}
         width={760}
@@ -883,6 +1293,54 @@ export default function Orders() {
                 变更次数：{detail.updateCount || 0} 次
               </Typography.Text>
             </Space>
+            <div style={{ marginBottom: 16, padding: 14, background: '#f6f8fb', borderRadius: 8 }}>
+              <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+                  <Typography.Text strong>{detail.source === 'obrase' ? '五段编码' : '四段编码'}</Typography.Text>
+                  <Button size="small" type="primary" loading={encoding} onClick={() => autoEncode(detail)}>自动匹配编码</Button>
+                </Space>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {detail.source === 'obrase'
+                    ? '多鸿依次为：工厂编码、材质、工厂机型、颜色、本地匹配图片文件名。面单模板独立维护。'
+                    : '汉森依次为：材质、工厂机型、颜色、本地匹配图片文件名。面单模板独立维护。'} 自动匹配后可逐段修正。
+                </Typography.Text>
+                {[
+                  ...(detail.source === 'obrase' ? [['factoryCode', '第一段 · 工厂编码']] : []),
+                  ['material', detail.source === 'obrase' ? '第二段 · 材质' : '第一段 · 材质'],
+                  ['model', detail.source === 'obrase' ? '第三段 · 工厂机型' : '第二段 · 工厂机型'],
+                  ['color', detail.source === 'obrase' ? '第四段 · 颜色' : '第三段 · 颜色'],
+                  ['imageFileName', detail.source === 'obrase' ? '第五段 · 匹配图片文件名' : '第四段 · 匹配图片文件名'],
+                  ['shippingTemplate', '面单模板（独立列）'],
+                ].map(([key, label]) => (
+                  <Space key={key} style={{ width: '100%' }}>
+                    <Typography.Text style={{ width: 170, flexShrink: 0 }}>{label}</Typography.Text>
+                    {key === 'factoryCode' || key === 'imageFileName' ? (
+                      <Input
+                        value={encodeParts[key] || ''}
+                        onChange={(event) => setEncodeParts((parts) => ({ ...parts, [key]: event.target.value }))}
+                        placeholder="未匹配，可手工填写"
+                      />
+                    ) : (
+                      <Select
+                        showSearch
+                        allowClear
+                        loading={quickOptionsLoading}
+                        value={encodeParts[key] || undefined}
+                        placeholder={`搜索${label}`}
+                        options={detailEncodeOptions(key)}
+                        filterOption={fuzzyOptionFilter}
+                        style={{ width: '100%' }}
+                        onChange={(value) => setEncodeParts((parts) => ({ ...parts, [key]: value || '' }))}
+                      />
+                    )}
+                  </Space>
+                ))}
+                <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>最终编码：{detail.encode || '—'}</Typography.Text>
+                  <Button size="small" loading={encoding} onClick={saveEncode}>保存编码</Button>
+                </Space>
+              </Space>
+            </div>
             <Typography.Title level={5}>标准化字段</Typography.Title>
             <Descriptions bordered size="small" column={2}>
               {Object.entries(detail.norm || {}).map(([key, value]) => (

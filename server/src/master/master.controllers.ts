@@ -10,11 +10,13 @@ import {
   Post,
   Put,
   Query,
+  Res,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { pinyin } from 'pinyin-pro';
 import * as XLSX from 'xlsx-js-style';
+import type { Response } from 'express';
 import {
   SalesSite,
   SalesSiteDocument,
@@ -43,6 +45,21 @@ function materialInitials(name: string): string {
     .join('')
     .replace(/[^a-zA-Z0-9]/g, '')
     .toUpperCase();
+}
+
+// 分段编码允许使用小数点，例如：2.0FGCX；避免首尾或连续小数点造成歧义。
+const MATERIAL_CODE_PATTERN = /^[A-Z0-9]+(?:\.[A-Z0-9]+)*$/;
+
+function mergedCellMatrix(sheet: XLSX.WorkSheet): unknown[][] {
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: false });
+  for (const range of sheet['!merges'] || []) {
+    const value = matrix[range.s.r]?.[range.s.c] ?? '';
+    for (let row = range.s.r; row <= range.e.r; row += 1) {
+      matrix[row] ||= [];
+      for (let column = range.s.c; column <= range.e.c; column += 1) matrix[row][column] = value;
+    }
+  }
+  return matrix;
 }
 
 function importedEnabled(value: unknown): boolean {
@@ -232,9 +249,9 @@ export class MaterialsController {
         conflicts.push(`第 ${excelRow} 行：材质名称为空，已跳过`);
         continue;
       }
-      if (!code || !/^[A-Z0-9]+$/.test(code)) {
+      if (!code || !MATERIAL_CODE_PATTERN.test(code)) {
         skipped += 1;
-        conflicts.push(`第 ${excelRow} 行：材质编码只能包含字母或数字，已跳过`);
+        conflicts.push(`第 ${excelRow} 行：材质编码仅支持字母、数字和小数点，且小数点不能连续或置于首尾，已跳过`);
         continue;
       }
 
@@ -271,6 +288,9 @@ export class MaterialsController {
     if (!name) throw new BadRequestException('材质名称不能为空');
     const code = String(body.code || materialInitials(name)).trim().toUpperCase();
     if (!code) throw new BadRequestException('无法自动生成材质编码，请手工填写');
+    if (!MATERIAL_CODE_PATTERN.test(code)) {
+      throw new BadRequestException('材质编码仅支持字母、数字和小数点，且小数点不能连续或置于首尾');
+    }
     if (await this.model.exists({ $or: [{ code }, { name }] })) {
       throw new ConflictException('材质编码或名称已存在，请使用已有材质或修改编码');
     }
@@ -290,6 +310,9 @@ export class MaterialsController {
     const name = String(body.name || '').trim();
     const code = String(body.code || '').trim().toUpperCase();
     if (!name || !code) throw new BadRequestException('材质名称和编码不能为空');
+    if (!MATERIAL_CODE_PATTERN.test(code)) {
+      throw new BadRequestException('材质编码仅支持字母、数字和小数点，且小数点不能连续或置于首尾');
+    }
     if (await this.model.exists({ _id: { $ne: id }, $or: [{ code }, { name }] })) {
       throw new ConflictException('材质编码或名称已存在');
     }
@@ -324,7 +347,9 @@ export class FactoryProductSpecsController {
     const filter: any = {};
     if (factoryId) {
       if (!Types.ObjectId.isValid(factoryId)) throw new BadRequestException('工厂参数无效');
-      filter.factoryId = factoryId;
+      // 历史手工新增的数据可能以字符串形式存储，Excel 导入的数据则为 ObjectId。
+      // 同时查询两种格式，保证迁移前后的数据都能在当前工厂 Tab 中展示。
+      filter.factoryId = { $in: [factoryId, new Types.ObjectId(factoryId)] };
     }
     const rows = await this.model
       .find(filter)
@@ -535,12 +560,20 @@ export class FactoryProductSpecsController {
     const compatibleModel = compatibleModels.join(',');
     const color = String(body.color || '').trim().replace(/\[\d+\]$/, '');
     if (!model || !color) throw new BadRequestException('机型和颜色不能为空');
-    const filter: any = { factoryId: body.factoryId, materialId: body.materialId, model, color };
+    const factoryId = new Types.ObjectId(String(body.factoryId));
+    const materialId = new Types.ObjectId(String(body.materialId));
+    // 同时兼容旧的字符串 ID，避免已有导入规格被重复新增。
+    const filter: any = {
+      factoryId: { $in: [String(body.factoryId), factoryId] },
+      materialId: { $in: [String(body.materialId), materialId] },
+      model,
+      color,
+    };
     if (excludeId) filter._id = { $ne: excludeId };
     if (await this.model.exists(filter)) {
       throw new ConflictException('相同的工厂、材质、机型、颜色组合已存在');
     }
-    const values = { ...body, model, compatibleModel, compatibleModels, color };
+    const values = { ...body, factoryId, materialId, model, compatibleModel, compatibleModels, color };
     delete values.factorySku;
     return values;
   }
@@ -593,8 +626,6 @@ export class ShippingTemplateRulesController {
     const templateName = String(body.templateName || '').trim();
     if (!site) throw new BadRequestException('站点不能为空');
     if (!platform) throw new BadRequestException('平台不能为空');
-    if (!countryName) throw new BadRequestException('到货国家不能为空');
-    if (!warehouse) throw new BadRequestException('仓库不能为空');
     if (!templateName) throw new BadRequestException('面单模板名称不能为空');
     return {
       ...body,
@@ -649,6 +680,105 @@ export class ShippingTemplateRulesController {
         : `站点“${rule.site}”/平台“${rule.platform}”/国家“${rule.countryName}”的默认规则`;
       throw new ConflictException(`${label}已配置面单模板，请编辑已有规则`);
     }
+  }
+
+  @Get('import-template')
+  downloadImportTemplate(@Res() response: Response) {
+    const sheet = XLSX.utils.aoa_to_sheet([
+      ['平台', '站点', '仓库', '到货国家', '推单快递模板'],
+      ['shein', '欧洲站点', '德国仓', '德国', '海外易仓DHLKleinpaket'],
+      ['shein', '欧洲站点', '德国仓', '波兰', '海外华硕DHL泛欧'],
+    ]);
+    sheet['!cols'] = [{ wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 34 }];
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, '国家面单模板');
+    response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    response.setHeader('Content-Disposition', "attachment; filename*=UTF-8''shipping-template-import-template.xlsx");
+    response.send(XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer' }));
+  }
+
+  @Post('import')
+  async importExcel(@Body() body: any) {
+    const fileName = String(body.fileName || '').trim();
+    const base64 = String(body.base64 || '').replace(/^data:.*?;base64,/, '');
+    if (!/\.xlsx?$/i.test(fileName)) throw new BadRequestException('只支持 .xlsx 或 .xls 文件');
+    if (!base64) throw new BadRequestException('导入文件不能为空');
+    if (Buffer.byteLength(base64, 'base64') > 30 * 1024 * 1024) throw new BadRequestException('导入文件不能超过 30MB');
+
+    let workbook: XLSX.WorkBook;
+    try {
+      workbook = XLSX.read(Buffer.from(base64, 'base64'), { type: 'buffer' });
+    } catch {
+      throw new BadRequestException('Excel 文件无法读取，请确认文件未损坏');
+    }
+
+    const headers = ['平台', '站点', '仓库', '到货国家', '推单快递模板'];
+    let rows: { excelRow: number; platform: string; site: string; warehouse: string; countryName: string; templateName: string }[] = [];
+    for (const sheetName of workbook.SheetNames) {
+      const matrix = mergedCellMatrix(workbook.Sheets[sheetName]);
+      const headerRow = matrix.slice(0, 20).findIndex((row) =>
+        headers.every((header, index) => String(row[index] || '').replace(/\s/g, '') === header),
+      );
+      if (headerRow < 0) continue;
+      rows = matrix.slice(headerRow + 1).map((row, index) => ({
+        excelRow: headerRow + index + 2,
+        platform: String(row[0] || '').trim(),
+        site: String(row[1] || '').trim(),
+        warehouse: String(row[2] || '').trim(),
+        countryName: String(row[3] || '').trim(),
+        templateName: String(row[4] || '').trim(),
+      }));
+      break;
+    }
+    if (!rows.length) {
+      throw new BadRequestException('无法识别 Excel 格式：第一行字段必须依次为“平台、站点、仓库、到货国家、推单快递模板”');
+    }
+
+    await this.indexReady;
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    const conflicts: string[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const values = [row.platform, row.site, row.templateName];
+      if (!values.some(Boolean)) continue;
+      if (values.some((value) => !value)) {
+        skipped += 1;
+        conflicts.push(`第 ${row.excelRow} 行：平台、站点和推单快递模板不能为空，已跳过`);
+        continue;
+      }
+      const key = [row.site, row.platform, row.warehouse, row.countryName, row.templateName]
+        .map((value) => value.toLowerCase())
+        .join('|');
+      if (seen.has(key)) {
+        skipped += 1;
+        conflicts.push(`第 ${row.excelRow} 行：站点、平台、仓库、到货国家和推单快递模板完全相同，已跳过`);
+        continue;
+      }
+      seen.add(key);
+      const rule = this.normalize({ ...row, enabled: true, applicableMaterials: [] });
+      try {
+        const existing = await this.model.findOne({
+          matchType: 'sitePlatform', site: rule.site, platform: rule.platform, warehouse: rule.warehouse,
+          countryName: rule.countryName, templateName: rule.templateName,
+          $or: [{ applicableMaterials: { $size: 0 } }, { applicableMaterials: { $exists: false } }],
+        });
+        await this.assertTemplateNameUnique(rule.templateName, existing ? String(existing._id) : undefined);
+        if (existing) {
+          existing.set(rule);
+          await existing.save();
+          updated += 1;
+        } else {
+          await this.model.create(rule);
+          created += 1;
+        }
+      } catch (error: any) {
+        skipped += 1;
+        conflicts.push(`第 ${row.excelRow} 行：${error?.message || '导入失败'}，已跳过`);
+      }
+    }
+    return { ok: true, fileName, created, updated, skipped, conflicts };
   }
 
   @Get() async list() {

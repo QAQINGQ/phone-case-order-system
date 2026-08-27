@@ -3,7 +3,18 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage } from 'mongoose';
 import { Order, OrderDocument } from './schemas/order.schema';
 import { Source, SourceDocument } from '../sources/source.schema';
-import { ShippingTemplateRule, ShippingTemplateRuleDocument } from '../master/master.schemas';
+import {
+  FactoryProductSpec,
+  FactoryProductSpecDocument,
+  Factory,
+  FactoryDocument,
+  Material,
+  MaterialDocument,
+  SalesSite,
+  SalesSiteDocument,
+  ShippingTemplateRule,
+  ShippingTemplateRuleDocument,
+} from '../master/master.schemas';
 import { QueryDto, UploadDto } from './dto/upload.dto';
 import { getProfile, NORM_LABELS, PROFILES } from '../common/profiles';
 import {
@@ -56,6 +67,167 @@ export const WORKFLOW_TRANSITIONS: Record<string, string[]> = {
   exception: ['pending_review', 'pending_design', 'pending_push'],
 };
 
+// 面单模板是订单的独立字段，不再拼进生产编码。多鸿订单额外以前置工厂编码开头。
+const ENCODE_PART_KEYS = ['factoryCode', 'material', 'model', 'color', 'imageFileName', 'shippingTemplate'] as const;
+type EncodePartKey = typeof ENCODE_PART_KEYS[number];
+type EncodeParts = Record<EncodePartKey, string>;
+
+const COUNTRY_SITE_LABELS: Array<{ site: string; countries: string[] }> = [
+  { site: '美国站点', countries: ['unitedstates', 'usa', 'us', '美国'] },
+  { site: '日本站点', countries: ['japan', 'jp', '日本'] },
+  { site: '墨西哥站点', countries: ['mexico', 'mx', '墨西哥'] },
+  { site: '英国站点', countries: ['unitedkingdom', 'uk', 'greatbritain', '英国'] },
+  { site: '巴西站点', countries: ['brazil', 'br', '巴西'] },
+  { site: '欧洲站点', countries: ['germany', 'deutschland', 'france', 'spain', 'italy', 'poland', 'austria', 'romania', 'portugal', 'switzerland', 'belgium', 'czechrepublic', 'hungary', 'slovakia', 'slovenia', 'croatia', 'bulgaria', '德国', '法国', '西班牙', '意大利', '波兰', '奥地利', '罗马尼亚', '葡萄牙', '瑞士', '比利时', '捷克', '匈牙利', '斯洛伐克', '斯洛文尼亚', '克罗地亚', '保加利亚'] },
+];
+const COLOR_ALIASES: Record<string, string> = {
+  'winered': '酒红色', burgundy: '酒红色', maroon: '酒红色', red: '红色', pink: '粉色', blue: '蓝色', green: '绿色', yellow: '黄色', orange: '橙色', purple: '紫色', black: '黑色', white: '白色', gold: '金色', silver: '银色', gray: '灰色', grey: '灰色', transparent: '透明', clear: '透明', '酒红': '酒红色',
+};
+const COUNTRY_ALIASES: Record<string, string> = {
+  unitedstates: '美国', usa: '美国', us: '美国', japan: '日本', jp: '日本', mexico: '墨西哥', mx: '墨西哥', unitedkingdom: '英国', uk: '英国', greatbritain: '英国', brazil: '巴西', br: '巴西', germany: '德国', de: '德国', deutschland: '德国', france: '法国', fr: '法国', spain: '西班牙', es: '西班牙', italy: '意大利', it: '意大利', poland: '波兰', pl: '波兰', austria: '奥地利', at: '奥地利', romania: '罗马尼亚', ro: '罗马尼亚', portugal: '葡萄牙', pt: '葡萄牙', switzerland: '瑞士', ch: '瑞士', belgium: '比利时', be: '比利时', czechrepublic: '捷克', cz: '捷克', hungary: '匈牙利', hu: '匈牙利', slovakia: '斯洛伐克', sk: '斯洛伐克', slovenia: '斯洛文尼亚', si: '斯洛文尼亚', croatia: '克罗地亚', hr: '克罗地亚', bulgaria: '保加利亚', bg: '保加利亚',
+};
+
+function normalized(value: unknown): string {
+  return String(value ?? '').normalize('NFKC').toLowerCase().replace(/[\s_\-—–,.，、/\\()[\]{}]+/g, '');
+}
+
+function normalizedModel(value: unknown): string {
+  return normalized(value)
+    .replace(/iphone/g, '苹果')
+    // IP13 / IPX / IPXR / IPXS 等均是工厂常用的苹果机型缩写。
+    .replace(/\bip(?=\d|x(?:r|s|max)?)/g, '苹果')
+    .replace(/苹果手机/g, '苹果')
+    .replace(/型号|手机壳|phonecase/g, '')
+    .replace(/promax/g, 'promax');
+}
+
+/**
+ * 统一三星/ Galaxy 系列的核心型号：Galaxy S25、三星S25、SMS25 均为 S25。
+ * 后缀是型号的一部分，S25、S25 Ultra、S25+、S25 FE 必须严格区分。
+ */
+function samsungModelCore(value: unknown): string {
+  const key = normalized(value);
+  const match = key.match(/(?:galaxy|samsung|三星|sm)?s(\d+)(ultra|plus|fe|edge|\+)?/i);
+  if (!match) return '';
+  const suffix = String(match[2] || '').toLowerCase() === 'plus' ? '+' : String(match[2] || '').toLowerCase();
+  return `s${match[1]}${suffix}`;
+}
+
+function modelMatchScore(left: unknown, right: unknown): number {
+  const leftKey = normalizedModel(left);
+  const rightKey = normalizedModel(right);
+  if (!leftKey || !rightKey) return 0;
+  if (leftKey === rightKey) return 1;
+  const leftSamsung = samsungModelCore(leftKey);
+  const rightSamsung = samsungModelCore(rightKey);
+  // 例如 Galaxy S25 ↔ SMS25；仅在完整核心号（含 Ultra / + / FE 等后缀）一致时成立。
+  if (leftSamsung && rightSamsung && leftSamsung === rightSamsung) return 0.96;
+  return fuzzyScore(leftKey, rightKey);
+}
+
+function normalizedColor(value: unknown): string {
+  const valueKey = normalized(value);
+  return COLOR_ALIASES[valueKey] || valueKey;
+}
+
+/**
+ * 订单往往只有颜色大类（如“黑色”），主数据则可能记录为“透黑”“磨砂黑”。
+ * 同一大类可用于定位规格，最终仍回填主数据中的精确颜色名，避免丢失工艺信息。
+ */
+function colorFamily(value: unknown): string {
+  const key = normalizedColor(value);
+  const families: Array<[string, string[]]> = [
+    ['black', ['black', '黑']],
+    ['white', ['white', '白']],
+    ['blue', ['blue', '蓝']],
+    ['red', ['red', '红', 'burgundy', 'maroon', 'wine']],
+    ['pink', ['pink', '粉']],
+    ['green', ['green', '绿']],
+    ['yellow', ['yellow', '黄']],
+    ['orange', ['orange', '橙']],
+    ['purple', ['purple', '紫']],
+    ['gold', ['gold', '金']],
+    ['silver', ['silver', '银']],
+    ['gray', ['gray', 'grey', '灰']],
+    ['transparent', ['transparent', 'clear', '透明', '透']],
+  ];
+  return families.find(([, terms]) => terms.some((term) => key.includes(term)))?.[0] || key;
+}
+
+function colorMatchScore(left: unknown, right: unknown): number {
+  const leftKey = normalizedColor(left);
+  const rightKey = normalizedColor(right);
+  if (!leftKey || !rightKey) return 0;
+  if (leftKey === rightKey) return 1;
+  // “黑色”与“透黑”这类同色系差异给予足够高的匹配分，随后输出主数据的“透黑”。
+  if (colorFamily(leftKey) === colorFamily(rightKey)) return 0.82;
+  return fuzzyScore(leftKey, rightKey);
+}
+
+function countryKeys(value: unknown): string[] {
+  const key = normalized(value);
+  const aliases = Object.entries(COUNTRY_ALIASES)
+    // “保加利亚(BG)”这类值去除括号后会变成“保加利亚bg”，需从中识别国家名称；
+    // 两位国家码只允许精确命中，避免在普通英文单词中误命中。
+    .filter(([alias]) => key === alias || (alias.length >= 3 && key.includes(alias)))
+    .map(([, country]) => country);
+  // 中文国家名通常还会携带两位代码，如“保加利亚(BG)”。国家中文名本身
+  // 不是 COUNTRY_ALIASES 的 key，故需要从所有别名值中再次识别一次。
+  const embeddedCountryNames = [...new Set(Object.values(COUNTRY_ALIASES))]
+    .filter((country) => normalized(country).length >= 2 && key.includes(normalized(country)));
+  return [...new Set([key, ...aliases, ...embeddedCountryNames])];
+}
+
+/** 多鸿的 skuPropertiesName 常为“iPhone 16 Pro / 黑色”，从中拆出机型和颜色。 */
+function splitSkuProperties(value: unknown): { model: string; color: string } {
+  const parts = String(value || '')
+    .split(/\s*[/|,，;；]+\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!parts.length) return { model: '', color: '' };
+  const modelIndex = parts.findIndex((part) => /iphone|\bip\d|galaxy|samsung|三星|苹果|华为|huawei|redmi|xiaomi|小米|oppo|vivo|pixel/i.test(part));
+  const index = modelIndex >= 0 ? modelIndex : 0;
+  return {
+    model: parts[index] || '',
+    color: parts.find((_, partIndex) => partIndex !== index) || '',
+  };
+}
+
+/** 同一平台在不同采集源的名称可能不同，例如 temu_semi 与 TEMU。 */
+function platformKeys(value: unknown): string[] {
+  const key = normalized(value);
+  const aliases = [key];
+  if (key.includes('temu')) aliases.push('temu');
+  if (key.includes('tiktok')) aliases.push('tiktok');
+  if (key.includes('shein')) aliases.push('shein');
+  return [...new Set(aliases.filter(Boolean))];
+}
+
+function editDistance(left: string, right: string): number {
+  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    let diagonal = previous[0];
+    previous[0] = i;
+    for (let j = 1; j <= right.length; j += 1) {
+      const above = previous[j];
+      previous[j] = left[i - 1] === right[j - 1] ? diagonal : Math.min(diagonal, above, previous[j - 1]) + 1;
+      diagonal = above;
+    }
+  }
+  return previous[right.length];
+}
+
+function fuzzyScore(left: string, right: string): number {
+  if (!left || !right) return 0;
+  if (left === right) return 1;
+  if (left.includes(right) || right.includes(left)) return Math.min(left.length, right.length) / Math.max(left.length, right.length) * 0.2 + 0.8;
+  return Math.max(0, 1 - editDistance(left, right) / Math.max(left.length, right.length));
+}
+
+function fileNameOf(relPath?: string | null): string {
+  return String(relPath || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() || '';
+}
+
 @Injectable()
 export class OrdersService {
   private readonly logger = new Logger(OrdersService.name);
@@ -65,6 +237,14 @@ export class OrdersService {
     @InjectModel(Source.name) private readonly sourceModel: Model<SourceDocument>,
     @InjectModel(ShippingTemplateRule.name)
     private readonly shippingRuleModel: Model<ShippingTemplateRuleDocument>,
+    @InjectModel(SalesSite.name)
+    private readonly salesSiteModel: Model<SalesSiteDocument>,
+    @InjectModel(Factory.name)
+    private readonly factoryModel: Model<FactoryDocument>,
+    @InjectModel(Material.name)
+    private readonly materialModel: Model<MaterialDocument>,
+    @InjectModel(FactoryProductSpec.name)
+    private readonly specModel: Model<FactoryProductSpecDocument>,
   ) {}
 
   private shippingTemplate(salesSite: string | null, source: string, norm: Record<string, any>, items: any[], rules: any[]) {
@@ -75,10 +255,14 @@ export class OrdersService {
     const channel = norm.channel;
     const materialText = JSON.stringify({ norm, items }).toLowerCase();
     const countryMatches = (rule: any) => [rule.countryCode, rule.countryName, ...(rule.countryAliases || [])].some((value) => equal(value, country));
-    const scopedRules = rules.filter((rule) => rule.matchType === 'sitePlatform' && equal(rule.site, salesSite) && (equal(rule.platform, source) || equal(rule.platform, channel)) && countryMatches(rule));
+    const sitePlatformRules = rules.filter((rule) =>
+      rule.matchType === 'sitePlatform' && equal(rule.site, salesSite) && (equal(rule.platform, source) || equal(rule.platform, channel)),
+    );
+    const scopedRules = sitePlatformRules.filter((rule) => countryMatches(rule));
     const matched =
       scopedRules.find((rule) => (rule.applicableMaterials || []).some((value: string) => materialText.includes(String(value).toLowerCase()))) ||
       scopedRules.find((rule) => !(rule.applicableMaterials || []).length) ||
+      sitePlatformRules.find((rule) => !rule.countryName && !rule.countryCode && !(rule.applicableMaterials || []).length) ||
       rules.find((rule) => rule.matchType === 'site' && equal(rule.site, salesSite)) ||
       rules.find((rule) => rule.matchType === 'platform' && (equal(rule.platform, source) || equal(rule.platform, channel))) ||
       rules.find((rule) => rule.matchType === 'countryState' && countryMatches(rule) && (rule.states || []).some((value: string) => equal(value, state))) ||
@@ -278,8 +462,8 @@ export class OrdersService {
         { 'norm.city': re },
         { 'items.title': re },
         { 'items.skuCode': re },
-        // 兜底：整条原始记录做正则，慢但能搜到任意字段
-        { $expr: { $regexMatch: { input: { $toString: '$raw' }, regex: kw, options: 'i' } } },
+        // raw 是对象时 $toString 会抛错；安全转换失败时返回空字符串。
+        { $expr: { $regexMatch: { input: { $convert: { input: '$raw', to: 'string', onError: '', onNull: '' } }, regex: kw, options: 'i' } } },
       ];
     }
 
@@ -515,6 +699,265 @@ export class OrdersService {
   async remove(id: string) {
     await this.orderModel.deleteOne({ _id: id });
     return { ok: true };
+  }
+
+  private buildEncode(parts: EncodeParts, source?: string): string | null {
+    const keys: EncodePartKey[] = source === 'obrase'
+      ? ['factoryCode', 'material', 'model', 'color', 'imageFileName']
+      : ['material', 'model', 'color', 'imageFileName'];
+    return keys.some((key) => Boolean(parts[key])) ? keys.map((key) => parts[key]).join('-') : null;
+  }
+
+  private emptyEncodeParts(): EncodeParts {
+    return { factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '' };
+  }
+
+  private countrySiteName(country: unknown): string {
+    const value = normalized(country);
+    // 先复用国家别名解析：可正确把“德国(DE)”归成“德国”。
+    // 不能单纯以长度过滤中文名，否则“德国”等两字国家会被遗漏。
+    const keys = countryKeys(country);
+    return COUNTRY_SITE_LABELS.find((item) => item.countries.some((candidate) =>
+      keys.includes(candidate) || candidate === value || (candidate.length >= 3 && value.includes(candidate)),
+    ))?.site || '';
+  }
+
+  private primaryRawItem(order: any): any {
+    const raw = order.raw || {};
+    return raw.goodsList?.[0] || raw.orders?.[0] || raw.items?.[0] || raw.orderItems?.[0] || raw.productList?.[0] || {};
+  }
+
+  /**
+   * 订单编码采用可解释的主数据检索：编码精确命中 → 机型/兼容机型评分 → 颜色别名 → 已匹配图片 → 面单模板。
+   * 词义差异由兼容机型和颜色别名承接，避免让不可控的大模型直接决定生产字段。
+   */
+  async autoEncode(id: string) {
+    const order = await this.orderModel.findById(id).lean();
+    if (!order) throw new NotFoundException('订单不存在');
+    const parts = this.emptyEncodeParts();
+    const rawItem = this.primaryRawItem(order);
+    const item = order.items?.[0] || {};
+    const isObrase = order.source === 'obrase';
+    // 汉森使用 outerId；多鸿优先 sourceOutSkuId，缺失时改用 outerIid / outerSkuId。
+    // 同时保留所有候选串参与材质判断，兼容前后带随机内容的 SKU。
+    const materialSources = isObrase
+      ? [rawItem.sourceOutSkuId, rawItem.outerIid, rawItem.outerSkuId, item.skuId, item.skuCode]
+      : [rawItem.outerId, rawItem.mappingSkuCode, item.skuCode];
+    const outerId = materialSources.map((value) => String(value || '').trim()).find(Boolean) || '';
+    const propertyParts = splitSkuProperties(rawItem.skuPropertiesName || item.sku || '');
+    const modelCode = isObrase
+      ? propertyParts.model
+      : String(rawItem.modelCode || item.modelCode || '').trim();
+    const colorCode = isObrase
+      ? propertyParts.color
+      : String(rawItem.colorCode || item.colorCode || '').trim();
+    const country = String(order.norm?.country || order.raw?.receiverCountry || '').trim();
+    const platform = String(order.raw?.platformType || order.norm?.channel || order.source || '').trim();
+    const siteLabel = this.countrySiteName(country);
+
+    const [sites, materials, shippingRules] = await Promise.all([
+      this.salesSiteModel.find({ enabled: { $ne: false } }).lean(),
+      this.materialModel.find({ enabled: { $ne: false } }).lean(),
+      this.shippingRuleModel.find({ enabled: { $ne: false } }).lean(),
+    ]);
+    const site = sites.find((row: any) => normalized(row.name) === normalized(siteLabel)) || null;
+    const factory = site?.factoryId
+      ? await this.factoryModel.findById(site.factoryId, { code: 1 }).lean()
+      : null;
+    // 多鸿的首段必须来自“国家 → 站点工厂 → 工厂编码”的主数据映射，
+    // 例如 保加利亚(BG) 会被归入欧洲站点，再取欧洲站点绑定工厂的编码。
+    if (order.source === 'obrase') parts.factoryCode = String((factory as any)?.code || '').trim();
+    const materialText = materialSources.map((value) => String(value || '')).filter(Boolean).join(' | ');
+    const upperOuterId = materialText.toUpperCase();
+    const outerTokens = upperOuterId.split(/[^A-Z0-9]+/).filter((value) => /[A-Z]/.test(value));
+    const normalizedMaterialText = normalized(materialText);
+    const materialMatches = materials.filter((row: any) => {
+      const codes = [row.code, ...(row.codeAliases || [])].map((value) => String(value).toUpperCase());
+      const names = [row.name, ...(row.aliases || [])].map(normalized).filter((value) => value.length >= 2);
+      return codes.some((code) => outerTokens.includes(code) || upperOuterId.includes(code))
+        || names.some((name) => normalizedMaterialText.includes(name));
+    });
+    const material = materialMatches[0] || null;
+    if (material) parts.material = material.name;
+
+    let selectedSpec: any = null;
+    let selectedModelScore = 0;
+    let selectedColorScore = 0;
+    if (site?.factoryId && materialMatches.length) {
+      const specs = await this.specModel.find({
+        factoryId: site.factoryId,
+        materialId: { $in: materialMatches.map((row: any) => row._id) },
+        enabled: { $ne: false },
+      }).populate('materialId', 'name').lean();
+      const queryModel = normalizedModel(modelCode);
+      const queryColor = normalizedColor(colorCode);
+      for (const spec of specs as any[]) {
+        const modelAliases = [spec.model, ...(spec.compatibleModels || []), ...String(spec.compatibleModel || '').split(/[,，、;；/\n]/)]
+          .map(normalizedModel)
+          .filter(Boolean);
+        const modelScore = Math.max(0, ...modelAliases.map((value) => modelMatchScore(queryModel, value)));
+        const colorAliases = String(spec.color || '').split(/[,，、;；/\n]/).map(normalizedColor).filter(Boolean);
+        const colorScore = Math.max(0, ...colorAliases.map((value) => colorMatchScore(queryColor, value)));
+        const score = modelScore * 0.75 + colorScore * 0.25;
+        if (score > selectedModelScore * 0.75 + selectedColorScore * 0.25) {
+          selectedSpec = spec;
+          selectedModelScore = modelScore;
+          selectedColorScore = colorScore;
+        }
+      }
+      if (selectedSpec && selectedModelScore >= 0.62) {
+        parts.material = selectedSpec.materialId?.name || parts.material;
+        parts.model = selectedSpec.model || '';
+        if (selectedColorScore >= 0.62) parts.color = selectedSpec.color || '';
+      }
+    }
+
+    parts.imageFileName = fileNameOf(order.matchImage);
+    const countryValues = countryKeys(country);
+    const platformValues = platformKeys(platform);
+    const siteValue = normalized(siteLabel);
+    const shippingRule = shippingRules
+      .map((rule: any) => {
+        // 面单规则必须以订单真实的平台类型与国家推导出的站点作为范围；
+        // 不能用订单自身的 source/channel 参与“规则平台”比较，否则所有 TikTok
+        // 订单都会误把任意规则视为平台匹配。
+        const platformScore = platformValues.includes(normalized(rule.platform)) ? 1 : 0;
+        const siteScore = !normalized(rule.site) || normalized(rule.site) === siteValue ? 1 : 0;
+        const ruleCountries = [rule.countryName, rule.countryCode, ...(rule.countryAliases || [])].flatMap(countryKeys).filter(Boolean);
+        const countryScore = ruleCountries.some((value) => countryValues.includes(value)) ? 1 : (!ruleCountries.length ? 0.5 : 0);
+        return { rule, platformScore, siteScore, countryScore, score: platformScore + siteScore + countryScore };
+      })
+      .filter((item) => item.platformScore && item.siteScore && item.countryScore)
+      // 国家明确匹配优先于站点内的默认规则；其余并列时保持规则创建顺序。
+      .sort((left, right) => right.countryScore - left.countryScore)[0]?.rule;
+    if (shippingRule) parts.shippingTemplate = shippingRule.templateName || '';
+
+    const encode = this.buildEncode(parts, order.source);
+    const encodeMatch = {
+      auto: true,
+      source: { outerId, modelCode, colorCode, receiverCountry: country, platformType: platform },
+      site: site ? { id: String(site._id), name: site.name, factoryId: String(site.factoryId || ''), factoryCode: parts.factoryCode } : null,
+      materialMatched: material ? { id: String(material._id), code: material.code, name: material.name } : null,
+      specMatched: selectedSpec ? { id: String(selectedSpec._id), modelScore: Number(selectedModelScore.toFixed(3)), colorScore: Number(selectedColorScore.toFixed(3)) } : null,
+      shippingRuleMatched: shippingRule ? { id: String(shippingRule._id), templateName: shippingRule.templateName } : null,
+      matchedAt: new Date().toISOString(),
+    };
+    await this.orderModel.updateOne({ _id: id }, { $set: { encode, encodeParts: parts, encodeMatch, encodeStatus: encode ? 'encoded' : 'unencoded' } });
+    return { ok: true, orderId: id, encode, parts, encodeMatch };
+  }
+
+  async batchAutoEncode(query: QueryDto) {
+    const filter: any = {};
+    if (query.source) filter.source = query.source;
+    if (query.status) filter['norm.status'] = query.status;
+    if (query.salesSite) filter.salesSite = query.salesSite;
+    if (query.workflowStatus) filter.workflowStatus = query.workflowStatus;
+    if (query.matchStatus) filter.matchStatus = query.matchStatus;
+    if (query.country) filter['norm.country'] = query.country;
+    if (query.dateFrom || query.dateTo) {
+      filter.orderTime = {};
+      if (query.dateFrom) filter.orderTime.$gte = new Date(query.dateFrom);
+      if (query.dateTo) filter.orderTime.$lte = new Date(query.dateTo);
+    }
+    if (query.keyword?.trim()) {
+      const kw = escapeRegExp(query.keyword.trim());
+      const re = new RegExp(kw, 'i');
+      filter.$or = [
+        { orderNo: re }, { 'norm.trackingNo': re }, { 'norm.buyerName': re }, { 'norm.phone': re },
+        { 'norm.city': re }, { 'items.title': re }, { 'items.skuCode': re },
+        { $expr: { $regexMatch: { input: { $convert: { input: '$raw', to: 'string', onError: '', onNull: '' } }, regex: kw, options: 'i' } } },
+      ];
+    }
+
+    // 与订单列表保持一致，只处理用户当前页，避免历史订单被无意重复重算。
+    const page = Math.max(1, Number(query.page) || 1);
+    const pageSize = Math.min(500, Math.max(1, Number(query.pageSize) || 20));
+    const orders = await this.orderModel
+      .find(filter, { _id: 1 })
+      .sort({ orderTime: -1, _id: -1 })
+      .skip((page - 1) * pageSize)
+      .limit(pageSize)
+      .lean();
+    let encoded = 0;
+    let unencoded = 0;
+    let failed = 0;
+    const failures: string[] = [];
+    const concurrency = 5;
+    for (let index = 0; index < orders.length; index += concurrency) {
+      const batch = orders.slice(index, index + concurrency);
+      const results = await Promise.all(batch.map(async (order: any) => {
+        try {
+          const result = await this.autoEncode(String(order._id));
+          return { ok: true, encoded: Boolean(result.encode) };
+        } catch (error: any) {
+          return { ok: false, id: String(order._id), message: error?.message || '自动匹配失败' };
+        }
+      }));
+      for (const result of results) {
+        if (!result.ok) {
+          failed += 1;
+          if (failures.length < 20) failures.push(`${result.id}：${result.message}`);
+        } else if (result.encoded) {
+          encoded += 1;
+        } else {
+          unencoded += 1;
+        }
+      }
+    }
+    return { ok: true, total: orders.length, encoded, unencoded, failed, failures };
+  }
+
+  private async learnCompatibleModel(order: any, parts: EncodeParts) {
+    const rawItem = this.primaryRawItem(order);
+    const item = order.items?.[0] || {};
+    const originalModel = order.source === 'obrase'
+      ? splitSkuProperties(rawItem.skuPropertiesName || item.sku || '').model
+      : String(rawItem.modelCode || item.modelCode || '').trim();
+    if (!originalModel || !parts.model || normalizedModel(originalModel) === normalizedModel(parts.model)) {
+      return { added: 0, reason: '订单原始机型为空，或与已选工厂机型相同' };
+    }
+
+    const siteLabel = this.countrySiteName(order.norm?.country || order.raw?.receiverCountry || '');
+    const site = await this.salesSiteModel.findOne({ name: siteLabel, enabled: { $ne: false } }).lean();
+    const material = await this.materialModel.findOne({ name: parts.material, enabled: { $ne: false } }).lean();
+    if (!site?.factoryId || !material) {
+      return { added: 0, reason: '未能定位订单对应的工厂或材质主数据' };
+    }
+
+    const specs = await this.specModel.find({
+      factoryId: { $in: [site.factoryId, String(site.factoryId)] },
+      materialId: { $in: [(material as any)._id, String((material as any)._id)] },
+      enabled: { $ne: false },
+    }).lean();
+    // 用户已选工厂机型可能来自下拉框，也可能直接输入；使用严格标准化/核心号匹配定位实际规格。
+    const targetSpecs = (specs as any[]).filter((spec) => modelMatchScore(parts.model, spec.model) >= 0.96);
+    let added = 0;
+    for (const spec of targetSpecs) {
+      const existing = [
+        ...(spec.compatibleModels || []),
+        ...String(spec.compatibleModel || '').split(/[,，、;；/\n]/),
+      ].map((value) => String(value).trim()).filter(Boolean);
+      if (existing.some((value) => normalizedModel(value) === normalizedModel(originalModel))) continue;
+      await this.specModel.updateOne({ _id: spec._id }, { $set: { compatibleModels: [...new Set([...existing, originalModel])] } });
+      added += 1;
+    }
+    return {
+      added,
+      originalModel,
+      factoryModel: parts.model,
+      reason: targetSpecs.length ? undefined : '未找到对应的工厂产品规格',
+    };
+  }
+
+  async updateEncode(id: string, input: Record<string, unknown>, learnCompatibleModel = false) {
+    const order = await this.orderModel.findById(id).lean();
+    if (!order) throw new NotFoundException('订单不存在');
+    const parts = this.emptyEncodeParts();
+    for (const key of ENCODE_PART_KEYS) parts[key] = String(input?.[key] || '').trim();
+    const encode = this.buildEncode(parts, order.source);
+    await this.orderModel.updateOne({ _id: id }, { $set: { encode, encodeParts: parts, encodeStatus: encode ? 'encoded' : 'unencoded', 'encodeMatch.manualUpdatedAt': new Date().toISOString() } });
+    const compatibilityLearning = learnCompatibleModel ? await this.learnCompatibleModel(order, parts) : undefined;
+    return { ok: true, orderId: id, encode, parts, compatibilityLearning };
   }
 
   async clear(source?: string) {

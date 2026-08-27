@@ -65,6 +65,14 @@ export class Order {
   @Prop({ default: null, index: true })
   encode: string | null;
 
+  /** 五段编码明细：材质、机型、颜色、匹配图片文件名、面单模板 */
+  @Prop({ type: Object, default: {} })
+  encodeParts: Record<string, string>;
+
+  /** 最近一次自动编码的命中说明，便于人工核对和修正 */
+  @Prop({ type: Object, default: {} })
+  encodeMatch: Record<string, any>;
+
   /** 编码状态：unencoded 未编码 / encoded 已编码 / pushed 已回传 */
   @Prop({ default: 'unencoded' })
   encodeStatus: string;

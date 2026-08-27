@@ -32,6 +32,11 @@ const IMAGE_EXT = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'];
 const IDB_NAME = 'image_match_db';
 const IDB_STORE = 'gallery_handles';
 
+function matchedFileName(relPath?: string | null): string {
+  if (!relPath) return '';
+  return relPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '';
+}
+
 /** 匹配状态展示 */
 const MATCH_META: Record<string, { label: string; color: string }> = {
   pending: { label: '未处理', color: 'default' },
@@ -487,6 +492,7 @@ export default function ImageMatch() {
     setMatchingId(row._id);
     try {
       const res = await api.imageMatch.matchOrder(row._id);
+      const encodeResult = await api.autoEncode(row._id).catch(() => null);
       if (res?.matched) {
         message.success(`自动匹配：${res.candidate?.fileName || ''}（相似度 ${((res.score ?? res.candidate?.similarity ?? 0) * 100).toFixed(1)}%）`);
       } else if (res?.review) {
@@ -503,6 +509,7 @@ export default function ImageMatch() {
           matchImage: res.candidate?.relPath || res.matchImage || null,
           matchSimilarity: res.score ?? null,
           matchCandidates: res.candidates || [],
+          ...(encodeResult ? { encode: encodeResult.encode, encodeParts: encodeResult.parts, encodeStatus: encodeResult.encode ? 'encoded' : 'unencoded' } : {}),
         });
       }
     } catch (e: any) {
@@ -545,6 +552,7 @@ export default function ImageMatch() {
       for (let i = 0; i < ids.length; i++) {
         try {
           const res = await api.imageMatch.matchOrder(ids[i]);
+          await api.autoEncode(ids[i]).catch(() => null);
           if (res?.matched) auto++;
           else if (res?.review) review++;
           else pending++;
@@ -585,6 +593,7 @@ export default function ImageMatch() {
     if (!candidateModal.row || !candidate?.relPath) return;
     const { _id } = candidateModal.row;
     await api.imageMatch.confirm(_id, candidate.relPath);
+    const encodeResult = await api.autoEncode(_id).catch(() => null);
     message.success('已确认匹配');
     setCandidateModal({ open: false, loading: false, row: null, candidates: [] });
     // 本地更新：标记为已匹配；若当前筛选为「待确认/未匹配」则移出列表
@@ -593,6 +602,7 @@ export default function ImageMatch() {
       matchImage: candidate.relPath,
       matchSimilarity: candidate.score ?? candidateModal.row.matchSimilarity ?? null,
       matchConfirmed: true,
+      ...(encodeResult ? { encode: encodeResult.encode, encodeParts: encodeResult.parts, encodeStatus: encodeResult.encode ? 'encoded' : 'unencoded' } : {}),
     });
   };
 
@@ -619,6 +629,7 @@ export default function ImageMatch() {
     setCandidateModal((m) => ({ ...m, loading: true }));
     try {
       const res = await api.imageMatch.matchOrder(row._id);
+      const encodeResult = await api.autoEncode(row._id).catch(() => null);
       const status = res?.status || 'review';
       const candidates = res?.candidates || [];
       // 更新弹窗内的候选数据
@@ -634,6 +645,7 @@ export default function ImageMatch() {
         matchImage: res?.candidate?.relPath || null,
         matchSimilarity: res?.score ?? null,
         matchCandidates: candidates,
+        ...(encodeResult ? { encode: encodeResult.encode, encodeParts: encodeResult.parts, encodeStatus: encodeResult.encode ? 'encoded' : 'unencoded' } : {}),
       });
       if (res?.matched) {
         message.success(`重新匹配成功：${res.candidate?.fileName || ''}（相似度 ${((res.score ?? 0) * 100).toFixed(1)}%）`);
@@ -793,6 +805,20 @@ export default function ImageMatch() {
           return (
             <Image src={url} width={52} height={52} style={{ objectFit: 'cover', borderRadius: 4 }} />
           );
+        },
+      },
+      {
+        title: '匹配文件名',
+        key: 'matchFileName',
+        width: 200,
+        ellipsis: true,
+        render: (_: any, row: OrderRow) => {
+          const fileName = matchedFileName(row.matchImage);
+          return fileName ? (
+            <Tooltip title={row.matchImage}>
+              <Typography.Text ellipsis style={{ display: 'block' }}>{fileName}</Typography.Text>
+            </Tooltip>
+          ) : <Typography.Text type="secondary">—</Typography.Text>;
         },
       },
       {

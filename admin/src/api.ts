@@ -71,6 +71,8 @@ export interface OrderRow {
   isFirstOrder?: boolean;
   encode?: string | null;
   encodeStatus?: string;
+  encodeParts?: { factoryCode?: string; material?: string; model?: string; color?: string; imageFileName?: string; shippingTemplate?: string };
+  encodeMatch?: Record<string, any>;
   matchImage?: string | null;
   matchStatus?: string;
   matchSimilarity?: number | null;
@@ -160,6 +162,14 @@ export const api = {
   transition: (id: string, to: string) =>
     http.post(`/api/orders/${id}/transition`, { to }).then((r) => r.data),
 
+  autoEncode: (id: string) => http.post(`/api/orders/${id}/encode/auto`).then((r) => r.data),
+
+  batchAutoEncode: (query: Record<string, unknown>) =>
+    http.post('/api/orders/encode/auto/batch', query, { timeout: 10 * 60_000 }).then((r) => r.data),
+
+  updateEncode: (id: string, parts: Record<string, string>, learnCompatibleModel = false) =>
+    http.put(`/api/orders/${id}/encode`, { parts, learnCompatibleModel }).then((r) => r.data),
+
   exportUrl: (source?: string) => {
     const base = getApiBase();
     const query = new URLSearchParams();
@@ -214,6 +224,19 @@ export const api = {
       anchor.remove();
     },
     shippingTemplateRules: crudApi('/api/shipping-template-rules'),
+    importShippingTemplateRules: (fileName: string, base64: string) =>
+      http.post('/api/shipping-template-rules/import', { fileName, base64 }, { timeout: 10 * 60_000 }).then((r) => r.data),
+    downloadShippingTemplateImportTemplate: async () => {
+      const response = await http.get('/api/shipping-template-rules/import-template', { responseType: 'blob' });
+      const url = URL.createObjectURL(response.data);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = '国家面单模板导入模板.xlsx';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    },
     shippingTemplateNameSimilarity: (name: string, excludeId?: string) =>
       http.get('/api/shipping-template-rules/name-similarity', { params: { name, excludeId } }).then((r) => r.data),
     materialCodePreview: (name: string) =>

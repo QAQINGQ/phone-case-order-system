@@ -52,6 +52,8 @@ function CrudShell(props: {
   const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<any>(null);
+  // 显式管理分页，避免 pageSize 固定为 15 后下拉选择看似可点、实际又被受控值覆盖。
+  const [tablePagination, setTablePagination] = useState({ current: 1, pageSize: 15 });
   const [form] = Form.useForm();
 
   const load = () => {
@@ -127,7 +129,17 @@ function CrudShell(props: {
             ),
           },
         ]}
-        pagination={{ pageSize: 15, showSizeChanger: true }}
+        pagination={{
+          current: tablePagination.current,
+          pageSize: tablePagination.pageSize,
+          showSizeChanger: true,
+          pageSizeOptions: [15, 30, 50, 100],
+          showTotal: (total) => `共 ${total} 条`,
+          onChange: (current, pageSize) => setTablePagination((previous) => ({
+            current: pageSize !== previous.pageSize ? 1 : current,
+            pageSize,
+          })),
+        }}
         scroll={{ x: 'max-content' }}
       />
       <Modal
@@ -425,7 +437,7 @@ function MaterialTab() {
             }}
           />
         </Form.Item>
-        <Form.Item name="code" label="材质编码" extra="名称输入完成后自动生成；如有重码可手工修改" rules={[{ pattern: /^[A-Za-z0-9]*$/, message: '只能输入字母或数字' }]}>
+        <Form.Item name="code" label="材质编码" extra="名称输入完成后自动生成；如有重码可手工修改。支持字母、数字和小数点" rules={[{ pattern: /^(?:[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$/, message: '仅支持字母、数字和小数点；小数点不能连续或置于首尾' }]}>
           <Input placeholder="留空自动生成" style={{ textTransform: 'uppercase' }} />
         </Form.Item>
         <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
@@ -510,11 +522,11 @@ function ShippingRuleForm({ form, sites, platforms, warehouses, materials, templ
         filterOption={(input, option) => String(option?.label || option?.value || '').toLowerCase().includes(input.toLowerCase())}
       />
     </Form.Item>
-    <Form.Item name="warehouse" label="仓库" rules={[{ required: true, message: '请选择或输入仓库' }]}>
-      <AutoComplete options={warehouses.map((value) => ({ value }))} placeholder="如 德国仓、法国仓" />
+    <Form.Item name="warehouse" label="仓库" extra="可选；仅用于记录或推单时传递仓库信息">
+      <AutoComplete options={warehouses.map((value) => ({ value }))} placeholder="如 德国仓、法国仓；无仓库可留空" />
     </Form.Item>
-    <Form.Item name="countryName" label="到货国家" rules={[{ required: true, message: '请输入到货国家' }]}>
-      <Input placeholder="如 法国、德国" />
+    <Form.Item name="countryName" label="到货国家" extra="可选；留空时作为该平台 + 站点的兜底规则">
+      <Input placeholder="如 法国、德国；不区分国家可留空" />
     </Form.Item>
     <Form.Item
       name="applicableMaterials"
@@ -565,6 +577,10 @@ function ShippingTemplateTab() {
   const [warehouses, setWarehouses] = useState<string[]>([]);
   const [materials, setMaterials] = useState<any[]>([]);
   const [templateNames, setTemplateNames] = useState<string[]>([]);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<any>(null);
+  const [dataVersion, setDataVersion] = useState(0);
   useEffect(() => {
     Promise.all([api.master.salesSites.list(), api.sources(), api.master.shippingTemplateRules.list(), api.master.materials.list()])
       .then(([siteRows, platformRows, ruleRows, materialRows]) => {
@@ -576,6 +592,38 @@ function ShippingTemplateTab() {
       })
       .catch((error) => message.error(errorText(error)));
   }, []);
+  const importExcel = async (file: File) => {
+    if (file.size > 30 * 1024 * 1024) {
+      message.error('导入文件不能超过 30MB');
+      return;
+    }
+    try {
+      setImporting(true);
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const result = await api.master.importShippingTemplateRules(file.name, base64);
+      setImportOpen(false);
+      setImportResult(result);
+      setDataVersion((value) => value + 1);
+      message.success('国家面单模板导入完成');
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setImporting(false);
+    }
+  };
+  const downloadTemplate = async () => {
+    try {
+      await api.master.downloadShippingTemplateImportTemplate();
+      message.success('模板已下载');
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
   const columns: ColumnsType<any> = [
     { title: '站点', dataIndex: 'site', width: 220 },
     { title: '平台', dataIndex: 'platform', width: 200 },
@@ -597,13 +645,68 @@ function ShippingTemplateTab() {
       message="正常情况下每个国家维护一条默认面单规则；欧洲跨仓只需增加材质例外规则，材质例外优先于国家默认规则。"
     />
     <CrudShell
+      key={dataVersion}
       api={api.master.shippingTemplateRules}
       columns={columns}
       addText="新增"
+      extraActions={<Button icon={<FileExcelOutlined />} onClick={() => setImportOpen(true)}>Excel 导入</Button>}
       emptyForm={() => ({ matchType: 'sitePlatform', site: '', platform: '', warehouse: '', countryName: '', applicableMaterials: [], templateName: '', enabled: true, remark: '' })}
       mapEditing={(row) => ({ ...row, applicableMaterials: row.applicableMaterials || [] })}
       renderForm={(form) => <ShippingRuleForm form={form} sites={sites} platforms={platforms} warehouses={warehouses} materials={materials} templateNames={templateNames} />}
     />
+    <Modal
+      title="导入国家面单模板"
+      open={importOpen}
+      onCancel={() => !importing && setImportOpen(false)}
+      footer={null}
+      width={700}
+      maskClosable={!importing}
+      closable={!importing}
+    >
+      <Typography.Title level={5}>导入注意事项</Typography.Title>
+      <ul style={{ paddingLeft: 22, lineHeight: 1.9, color: 'rgba(0,0,0,0.65)' }}>
+        <li>支持 .xlsx 和 .xls，文件大小不能超过 30MB。</li>
+        <li>字段列顺序必须为：平台、站点、仓库、到货国家、推单快递模板。</li>
+        <li>支持平台、站点、仓库的纵向合并单元格；系统会自动将合并区域的值补齐到每条国家规则。</li>
+        <li>平台、站点、推单快递模板必填；仓库和到货国家可留空。仅当五项信息完全相同时，才会视为重复并跳过。</li>
+        <li>已有完全相同的五项规则会更新；同一国家使用不同模板的记录会分别保留。</li>
+      </ul>
+      <div style={{ background: '#f5f7fa', borderRadius: 8, padding: 16, marginTop: 16 }}>
+        <Typography.Text strong>第一次导入？</Typography.Text>
+        <Typography.Paragraph type="secondary" style={{ margin: '6px 0 12px' }}>
+          请下载模板，并按“平台、站点、仓库、到货国家、推单快递模板”的顺序填写。
+        </Typography.Paragraph>
+        <Button icon={<DownloadOutlined />} onClick={downloadTemplate}>下载导入模板</Button>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 24 }}>
+        <Button disabled={importing} onClick={() => setImportOpen(false)}>取消</Button>
+        <Upload accept=".xlsx,.xls" showUploadList={false} disabled={importing} beforeUpload={(file) => {
+          void importExcel(file as File);
+          return Upload.LIST_IGNORE;
+        }}>
+          <Button type="primary" icon={<UploadOutlined />} loading={importing}>选择文件并导入</Button>
+        </Upload>
+      </div>
+    </Modal>
+    <Modal
+      title="国家面单模板导入结果"
+      open={!!importResult}
+      onCancel={() => setImportResult(null)}
+      footer={<Button type="primary" onClick={() => setImportResult(null)}>知道了</Button>}
+    >
+      {importResult && <Space direction="vertical" size={8} style={{ width: '100%' }}>
+        <Typography.Text>文件：{importResult.fileName}</Typography.Text>
+        <Typography.Text>新增：{importResult.created} 条</Typography.Text>
+        <Typography.Text>更新：{importResult.updated} 条</Typography.Text>
+        <Typography.Text>跳过：{importResult.skipped} 条</Typography.Text>
+        {!!importResult.conflicts?.length && <Alert
+          type="warning"
+          showIcon
+          message={`发现 ${importResult.conflicts.length} 项冲突或提示`}
+          description={<div style={{ maxHeight: 220, overflow: 'auto' }}>{importResult.conflicts.map((item: string, index: number) => <div key={index}>• {item}</div>)}</div>}
+        />}
+      </Space>}
+    </Modal>
   </>;
 }
 

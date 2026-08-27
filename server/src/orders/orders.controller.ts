@@ -6,6 +6,7 @@ import {
   Header,
   Param,
   Post,
+  Put,
   Query,
   Res,
 } from '@nestjs/common';
@@ -70,6 +71,28 @@ export class OrdersController {
   @Post(':id/transition')
   transition(@Param('id') id: string, @Body('to') to: string) {
     return this.orders.transition(id, to);
+  }
+
+  /** 按当前筛选条件批量重算订单编码（仅当前页） */
+  @Post('encode/auto/batch')
+  batchAutoEncode(@Body() query: QueryDto) {
+    return this.orders.batchAutoEncode(query);
+  }
+
+  /** 按订单原始字段、主数据和本地匹配图自动生成订单编码 */
+  @Post(':id/encode/auto')
+  autoEncode(@Param('id') id: string) {
+    return this.orders.autoEncode(id);
+  }
+
+  /** 人工修正订单编码或独立面单模板 */
+  @Put(':id/encode')
+  updateEncode(@Param('id') id: string, @Body() body: Record<string, unknown>) {
+    return this.orders.updateEncode(
+      id,
+      (body.parts || {}) as Record<string, unknown>,
+      Boolean(body.learnCompatibleModel),
+    );
   }
 
   @Delete(':id')
