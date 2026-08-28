@@ -581,8 +581,17 @@ export class OrdersService {
       { $limit: 50 },
     ];
 
+    const statusPipeline: PipelineStage[] = source
+      ? build('norm.status')
+      : [
+          { $match: match },
+          { $group: { _id: { value: '$norm.status', source: '$source' }, count: { $sum: 1 } } },
+          { $match: { '_id.value': { $nin: [null, ''] } } },
+          { $sort: { count: -1 } },
+          { $limit: 50 },
+        ];
     const [status, country, carrier, shop, salesSite, workflow] = await Promise.all([
-      this.orderModel.aggregate(build('norm.status')),
+      this.orderModel.aggregate(statusPipeline),
       this.orderModel.aggregate(build('norm.country')),
       this.orderModel.aggregate(build('norm.carrier')),
       this.orderModel.aggregate(build('norm.shop')),
@@ -592,7 +601,10 @@ export class OrdersService {
 
     const map = (rows: any[]) => rows.map((r) => ({ value: r._id, count: r.count }));
     return {
-      status: map(status),
+      // 全部来源时保留来源，避免汉森 COMPLETE 与多鸿“已完成”在界面上重名。
+      status: source
+        ? map(status)
+        : status.map((r: any) => ({ value: r._id.value, count: r.count, source: r._id.source })),
       country: map(country),
       carrier: map(carrier),
       shop: map(shop),

@@ -1142,13 +1142,16 @@ export default function Orders() {
           allowClear
           value={status}
           onChange={(v) => {
-            setStatus(v);
+            const [facetSource, facetStatus] = String(v || '').split('::');
+            // 在“全部采集源”下选择状态时，同时限定其来源，避免同名中文状态混在一起。
+            if (facetStatus) setSource(facetSource);
+            setStatus(facetStatus || v);
             setPage(1);
           }}
           options={(facets?.status || []).map((s) => ({
-            value: s.value,
-            // value 保持原始状态码供接口筛选，label 仅面向用户显示。
-            label: `${platformStatus(s.value).label} (${s.count})`,
+            value: s.source ? `${s.source}::${s.value}` : s.value,
+            // 全部来源下加来源前缀，避免不同系统的同义状态看起来完全相同。
+            label: `${platformStatus(s.value).label}${s.source ? ` · ${sourceLabel(s.source)}` : ''} (${s.count})`,
           }))}
         />
         <Select

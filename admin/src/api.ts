@@ -109,7 +109,7 @@ export interface FieldsResp {
 }
 
 export interface FacetResp {
-  status: { value: string; count: number }[];
+  status: { value: string; count: number; source?: string }[];
   country: { value: string; count: number }[];
   carrier: { value: string; count: number }[];
   shop: { value: string; count: number }[];
