@@ -60,6 +60,11 @@ export class QueryDto {
   @IsString()
   salesSite?: string;
 
+  /** 按主数据站点归属筛选；由订单收货国家动态推导，不等同于原始销售店铺 */
+  @IsOptional()
+  @IsString()
+  site?: string;
+
   @IsOptional()
   @IsString()
   workflowStatus?: string;

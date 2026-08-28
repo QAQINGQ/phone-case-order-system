@@ -471,6 +471,17 @@ export class OrdersService {
     const sortDir = query.sortOrder === 'asc' ? 1 : -1;
     const sort: any = { [sortField]: sortDir, _id: -1 };
 
+    if (query.site) {
+      const [sites, rows] = await Promise.all([
+        this.salesSiteModel.find({ enabled: { $ne: false } }, { name: 1 }).lean(),
+        this.orderModel.find(filter).sort(sort).lean(),
+      ]);
+      const scoped = rows.filter((row: any) =>
+        normalized(this.siteForCountry(row.norm?.country || row.raw?.receiverCountry || row.raw?.idCard || '', sites)) === normalized(query.site),
+      );
+      return { items: scoped.slice((page - 1) * pageSize, page * pageSize), total: scoped.length, page, pageSize };
+    }
+
     const [items, total] = await Promise.all([
       this.orderModel
         .find(filter)
@@ -722,6 +733,19 @@ export class OrdersService {
     ))?.site || '';
   }
 
+  /**
+   * 根据收货国家归属主数据站点。优先匹配用户新增的“国家站点”，
+   * 再回退到既有的欧洲等区域站点，因此新增德国站点后会覆盖欧洲站点的兜底归属。
+   */
+  private siteForCountry(country: unknown, sites: Array<{ name?: string; enabled?: boolean }>): string {
+    const countryValues = countryKeys(country).map(normalized).filter(Boolean);
+    const directSite = sites.find((site) => {
+      const siteKey = normalized(site.name).replace(/站点$/, '');
+      return siteKey.length >= 2 && countryValues.some((value) => value === siteKey || value.includes(siteKey) || siteKey.includes(value));
+    });
+    return directSite?.name || this.countrySiteName(country);
+  }
+
   private primaryRawItem(order: any): any {
     const raw = order.raw || {};
     return raw.goodsList?.[0] || raw.orders?.[0] || raw.items?.[0] || raw.orderItems?.[0] || raw.productList?.[0] || {};
@@ -753,13 +777,13 @@ export class OrdersService {
       : String(rawItem.colorCode || item.colorCode || '').trim();
     const country = String(order.norm?.country || order.raw?.receiverCountry || '').trim();
     const platform = String(order.raw?.platformType || order.norm?.channel || order.source || '').trim();
-    const siteLabel = this.countrySiteName(country);
 
     const [sites, materials, shippingRules] = await Promise.all([
       this.salesSiteModel.find({ enabled: { $ne: false } }).lean(),
       this.materialModel.find({ enabled: { $ne: false } }).lean(),
       this.shippingRuleModel.find({ enabled: { $ne: false } }).lean(),
     ]);
+    const siteLabel = this.siteForCountry(country, sites);
     const site = sites.find((row: any) => normalized(row.name) === normalized(siteLabel)) || null;
     const factory = site?.factoryId
       ? await this.factoryModel.findById(site.factoryId, { code: 1 }).lean()
@@ -812,7 +836,11 @@ export class OrdersService {
       }
     }
 
-    parts.imageFileName = fileNameOf(order.matchImage);
+    // 只有高置信自动命中或人工确认后的本地匹配图才能进入生产编码。
+    // review 状态仅代表“有候选待人工选择”，绝不能把候选第一名带入图片段。
+    parts.imageFileName = order.matchConfirmed || order.matchStatus === 'matched'
+      ? fileNameOf(order.matchImage)
+      : '';
     const countryValues = countryKeys(country);
     const platformValues = platformKeys(platform);
     const siteValue = normalized(siteLabel);
@@ -872,12 +900,25 @@ export class OrdersService {
     // 与订单列表保持一致，只处理用户当前页，避免历史订单被无意重复重算。
     const page = Math.max(1, Number(query.page) || 1);
     const pageSize = Math.min(500, Math.max(1, Number(query.pageSize) || 20));
-    const orders = await this.orderModel
-      .find(filter, { _id: 1 })
-      .sort({ orderTime: -1, _id: -1 })
-      .skip((page - 1) * pageSize)
-      .limit(pageSize)
-      .lean();
+    let orders: any[];
+    if (query.site) {
+      // 站点是由收货国家动态归属的，无法直接用单个数据库字段筛选；
+      // 先按其它条件取数，再按与列表一致的归属规则截取当前页。
+      const [sites, rows] = await Promise.all([
+        this.salesSiteModel.find({ enabled: { $ne: false } }, { name: 1 }).lean(),
+        this.orderModel.find(filter, { _id: 1, norm: 1, raw: 1 }).sort({ orderTime: -1, _id: -1 }).lean(),
+      ]);
+      orders = rows
+        .filter((row: any) => normalized(this.siteForCountry(row.norm?.country || row.raw?.receiverCountry || row.raw?.idCard || '', sites)) === normalized(query.site))
+        .slice((page - 1) * pageSize, page * pageSize);
+    } else {
+      orders = await this.orderModel
+        .find(filter, { _id: 1 })
+        .sort({ orderTime: -1, _id: -1 })
+        .skip((page - 1) * pageSize)
+        .limit(pageSize)
+        .lean();
+    }
     let encoded = 0;
     let unencoded = 0;
     let failed = 0;
@@ -917,8 +958,9 @@ export class OrdersService {
       return { added: 0, reason: '订单原始机型为空，或与已选工厂机型相同' };
     }
 
-    const siteLabel = this.countrySiteName(order.norm?.country || order.raw?.receiverCountry || '');
-    const site = await this.salesSiteModel.findOne({ name: siteLabel, enabled: { $ne: false } }).lean();
+    const sites = await this.salesSiteModel.find({ enabled: { $ne: false } }).lean();
+    const siteLabel = this.siteForCountry(order.norm?.country || order.raw?.receiverCountry || order.raw?.idCard || '', sites);
+    const site = sites.find((row: any) => normalized(row.name) === normalized(siteLabel));
     const material = await this.materialModel.findOne({ name: parts.material, enabled: { $ne: false } }).lean();
     if (!site?.factoryId || !material) {
       return { added: 0, reason: '未能定位订单对应的工厂或材质主数据' };

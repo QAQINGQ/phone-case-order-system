@@ -294,9 +294,12 @@ export const api = {
     matchUrl: (url: string) => http.post('/api/image-match/match-url', { url }).then((r) => r.data),
     matchOrder: (orderId: string) =>
       http.post('/api/image-match/match-order', { orderId }, { timeout: 60_000 }).then((r) => r.data),
+    matchOrders: (orderIds: string[]) =>
+      http.post('/api/image-match/match-orders', { orderIds }, { timeout: 10 * 60_000 }).then((r) => r.data),
     candidates: (orderId: string) => http.get(`/api/image-match/candidates/${orderId}`).then((r) => r.data),
     confirm: (orderId: string, relPath: string) => http.post('/api/image-match/confirm', { orderId, relPath }).then((r) => r.data),
     reject: (orderId: string) => http.post('/api/image-match/reject', { orderId }).then((r) => r.data),
+    dismiss: (orderId: string) => http.post('/api/image-match/dismiss', { orderId }).then((r) => r.data),
     undo: (orderId: string) => http.post('/api/image-match/undo', { orderId }).then((r) => r.data),
   },
 };

@@ -93,6 +93,12 @@ export class ImageMatchController {
     return this.service.matchOrder(orderId);
   }
 
+  /** 当前页订单批量匹配：浏览器只发一次请求，服务端以受控并发完成图片检索。 */
+  @Post('match-orders')
+  matchOrders(@Body('orderIds') orderIds: string[]) {
+    return this.service.matchOrders(orderIds);
+  }
+
   /** 查看订单 Top 候选，供人工二次确认 */
   @Get('candidates/:orderId')
   candidates(@Param('orderId') orderId: string) {
@@ -109,6 +115,12 @@ export class ImageMatchController {
   @Post('reject')
   reject(@Body('orderId') orderId: string) {
     return this.service.rejectMatch(orderId);
+  }
+
+  /** 关闭待确认窗口：保留候选，不将它们作为错误样本记录 */
+  @Post('dismiss')
+  dismiss(@Body('orderId') orderId: string) {
+    return this.service.dismissReview(orderId);
   }
 
   /** 撤回确认：已匹配 → 回到待确认 */

@@ -710,11 +710,14 @@ export class ImageMatchService {
       await this.updateOrderMatch(orderId, {
         matchHash: query.hash,
         matchStatus: status,
-        matchImage: top?.relPath || null,
+        // 待确认候选只能保存在 matchCandidates，不能抢先写入正式匹配图；
+        // 否则后续编码会把候选第一名误当作人工确认结果。
+        matchImage: status === 'matched' ? top?.relPath || null : null,
         matchSimilarity: top?.score || null,
         matchCandidates: candidates,
         matchConfidenceGap: roundScore(gap),
         matchSource: query.embedding ? 'local_clip_multi_feature' : 'local_multi_feature',
+        matchConfirmed: status === 'matched',
         matchedAt: new Date(),
       });
       return {
@@ -738,6 +741,7 @@ export class ImageMatchService {
       matchSimilarity: hit ? hit.similarity : null,
       matchCandidates: hit ? [hit] : [],
       matchSource: 'legacy_ahash',
+      matchConfirmed: !!hit,
       matchedAt: new Date(),
     });
     return {
@@ -746,6 +750,47 @@ export class ImageMatchService {
       candidate: hit,
       hash,
       maxDistance: cfg.maxDistance,
+    };
+  }
+
+  /**
+   * 页面级批量检索。图片下载、特征提取和 CLIP 推理都较重，限制为两个并发任务，
+   * 避免一次导入大量订单时把本地内存或模型进程压满。
+   */
+  async matchOrders(orderIds: string[]) {
+    const ids = [...new Set((Array.isArray(orderIds) ? orderIds : [])
+      .map((id) => String(id || '').trim())
+      .filter(Boolean))].slice(0, 100);
+    if (!ids.length) throw new BadRequestException('请至少传入一条订单');
+
+    const results: any[] = new Array(ids.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const index = cursor++;
+        if (index >= ids.length) return;
+        const orderId = ids[index];
+        try {
+          results[index] = await this.matchOrder(orderId);
+        } catch (error: any) {
+          results[index] = {
+            orderId,
+            matched: false,
+            review: false,
+            status: 'failed',
+            error: error?.message || '图片匹配失败',
+          };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(2, ids.length) }, () => worker()));
+
+    return {
+      total: ids.length,
+      matched: results.filter((item) => item?.matched).length,
+      review: results.filter((item) => item?.review).length,
+      failed: results.filter((item) => item?.status === 'failed').length,
+      results,
     };
   }
 
@@ -803,6 +848,19 @@ export class ImageMatchService {
       matchConfirmed: false,
       matchRejectedAt: new Date(),
       matchRejectedImages: [...prevRejected],
+    });
+    return { ok: true, orderId };
+  }
+
+  /** 关闭候选窗口但不把候选标记为负样本；仅撤销当前图片段，保留后续继续选择的候选。 */
+  async dismissReview(orderId: string) {
+    const order = await this.orderModel.findById(orderId).lean();
+    if (!order) throw new NotFoundException('订单不存在');
+    await this.updateOrderMatch(orderId, {
+      matchStatus: (order.matchCandidates || []).length ? 'review' : 'pending',
+      matchImage: null,
+      matchSimilarity: null,
+      matchConfirmed: false,
     });
     return { ok: true, orderId };
   }

@@ -506,7 +506,7 @@ export default function ImageMatch() {
       if (res?.status) {
         patchRowLocally(row._id, {
           matchStatus: res.status,
-          matchImage: res.candidate?.relPath || res.matchImage || null,
+          matchImage: res.matched ? res.candidate?.relPath || res.matchImage || null : null,
           matchSimilarity: res.score ?? null,
           matchCandidates: res.candidates || [],
           ...(encodeResult ? { encode: encodeResult.encode, encodeParts: encodeResult.parts, encodeStatus: encodeResult.encode ? 'encoded' : 'unencoded' } : {}),
@@ -642,7 +642,7 @@ export default function ImageMatch() {
       // 同步更新列表行
       patchRowLocally(row._id, {
         matchStatus: status,
-        matchImage: res?.candidate?.relPath || null,
+        matchImage: res?.matched ? res?.candidate?.relPath || null : null,
         matchSimilarity: res?.score ?? null,
         matchCandidates: candidates,
         ...(encodeResult ? { encode: encodeResult.encode, encodeParts: encodeResult.parts, encodeStatus: encodeResult.encode ? 'encoded' : 'unencoded' } : {}),
