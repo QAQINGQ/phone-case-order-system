@@ -1,4 +1,4 @@
-import { Controller, Get, Query, Res } from '@nestjs/common';
+import { Controller, Get, Logger, Query, Res } from '@nestjs/common';
 import { Public } from '../auth/auth.guard';
 import type { Response } from 'express';
 
@@ -10,6 +10,8 @@ import type { Response } from 'express';
  */
 @Controller('api')
 export class ProxyController {
+  private readonly logger = new Logger(ProxyController.name);
+
   @Public()
   @Get('image-proxy')
   async imageProxy(@Query('url') url: string, @Res() res: Response) {
@@ -18,7 +20,12 @@ export class ProxyController {
     }
     try {
       const resp = await fetch(url, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+        headers: {
+          // 部分电商 CDN 会拒绝 Node 的默认请求头，模拟普通浏览器图片请求。
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36',
+          Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        },
         redirect: 'follow',
       });
       const ct = resp.headers.get('content-type') || '';
@@ -29,7 +36,8 @@ export class ProxyController {
       res.setHeader('Content-Type', ct);
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(buf);
-    } catch {
+    } catch (error: any) {
+      this.logger.warn(`图片代理拉取失败：${error?.message || '未知错误'}；${url.slice(0, 180)}`);
       res.status(502).send('图片代理失败');
     }
   }

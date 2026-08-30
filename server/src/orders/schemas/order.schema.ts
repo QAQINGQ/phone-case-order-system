@@ -49,6 +49,13 @@ export class Order {
   @Prop({ default: null, index: true })
   salesSite: string | null;
 
+  /**
+   * 订单收货国家归属到的主数据站点（美国站点、欧洲站点等）。
+   * 在入库/重处理时物化保存，列表筛选与统计不再逐条动态解析国家。
+   */
+  @Prop({ default: null, index: true })
+  assignedSite: string | null;
+
   /** 本地工作流状态：pending_review 待审核 / pending_design 待作图 / pending_push 待推送 / pushed 已推送 / done 完成 / exception 异常 */
   @Prop({ default: 'pending_review', index: true })
   workflowStatus: string;
@@ -189,6 +196,8 @@ OrderSchema.index({ 'norm.status': 1 });
 OrderSchema.index({ 'norm.country': 1 });
 OrderSchema.index({ 'norm.trackingNo': 1 });
 OrderSchema.index({ salesSite: 1 });
+OrderSchema.index({ source: 1, assignedSite: 1, workflowStatus: 1, orderTime: -1 });
+OrderSchema.index({ assignedSite: 1, orderTime: -1 });
 OrderSchema.index({ workflowStatus: 1 });
 OrderSchema.index({ pusher: 1 });
 OrderSchema.index({ factoryId: 1 });

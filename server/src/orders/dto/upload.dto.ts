@@ -44,6 +44,12 @@ export class UploadDto {
 }
 
 export class QueryDto {
+  /** 批量操作时由用户在订单页明确勾选的订单 ID；为空时禁止批量处理。 */
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  ids?: string[];
+
   @IsOptional()
   @IsString()
   source?: string;

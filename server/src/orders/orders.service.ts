@@ -61,9 +61,10 @@ export const WORKFLOW_LABELS: Record<string, string> = {
 export const WORKFLOW_TRANSITIONS: Record<string, string[]> = {
   pending_review: ['pending_design', 'exception'],
   pending_design: ['pending_push', 'exception'],
-  pending_push: ['pushed', 'exception'],
-  pushed: ['done', 'exception'],
-  done: ['exception'],
+  // 图片无法匹配时，允许人工退回待作图补图后再继续流转。
+  pending_push: ['pending_design', 'pushed', 'exception'],
+  pushed: ['pending_design', 'done', 'exception'],
+  done: ['pending_design', 'exception'],
   exception: ['pending_review', 'pending_design', 'pending_push'],
 };
 
@@ -302,7 +303,10 @@ export class OrdersService {
     if (!records.length) return result;
 
     const now = new Date();
-    const shippingRules = await this.shippingRuleModel.find({ enabled: { $ne: false } }).lean();
+    const [shippingRules, sites] = await Promise.all([
+      this.shippingRuleModel.find({ enabled: { $ne: false } }).lean(),
+      this.salesSiteModel.find({ enabled: { $ne: false } }, { name: 1 }).lean(),
+    ]);
 
     // 同批次内先按 dedupKey 收敛，后出现的覆盖先出现的
     const staged = new Map<string, any>();
@@ -344,6 +348,7 @@ export class OrdersService {
         orderNo: item.orderNo,
         orderTime: item.orderTime,
         salesSite: item.salesSite,
+        assignedSite: this.siteForCountry(item.norm?.country || item.raw?.receiverCountry || item.raw?.idCard || '', sites) || null,
         norm: item.norm,
         ...this.shippingTemplate(item.salesSite, source, item.norm, item.items, shippingRules),
         items: item.items,
@@ -441,6 +446,7 @@ export class OrdersService {
     if (query.source) filter.source = query.source;
     if (query.status) filter['norm.status'] = query.status;
     if (query.salesSite) filter.salesSite = query.salesSite;
+    if (query.site) filter.assignedSite = query.site;
     if (query.workflowStatus) filter.workflowStatus = query.workflowStatus;
     if (query.matchStatus) filter.matchStatus = query.matchStatus;
     if (query.country) filter['norm.country'] = query.country;
@@ -470,17 +476,6 @@ export class OrdersService {
     const sortField = query.sortBy || 'orderTime';
     const sortDir = query.sortOrder === 'asc' ? 1 : -1;
     const sort: any = { [sortField]: sortDir, _id: -1 };
-
-    if (query.site) {
-      const [sites, rows] = await Promise.all([
-        this.salesSiteModel.find({ enabled: { $ne: false } }, { name: 1 }).lean(),
-        this.orderModel.find(filter).sort(sort).lean(),
-      ]);
-      const scoped = rows.filter((row: any) =>
-        normalized(this.siteForCountry(row.norm?.country || row.raw?.receiverCountry || row.raw?.idCard || '', sites)) === normalized(query.site),
-      );
-      return { items: scoped.slice((page - 1) * pageSize, page * pageSize), total: scoped.length, page, pageSize };
-    }
 
     const [items, total] = await Promise.all([
       this.orderModel
@@ -613,15 +608,78 @@ export class OrdersService {
     };
   }
 
-  async stats() {
+  /**
+   * assignedSite 是为了让站点筛选、计数可以走索引而持久化的字段。
+   * 旧订单在字段上线前已入库，因此首次打开订单页时补齐缺失字段；
+   * 已写入 null 的未知国家不会再次参与回填，避免每次统计反复扫描。
+   */
+  private async backfillMissingAssignedSites(): Promise<number> {
+    const orders = await this.orderModel
+      .find(
+        { assignedSite: { $exists: false } },
+        { _id: 1, norm: 1, raw: 1 },
+      )
+      .limit(2000)
+      .lean();
+    if (!orders.length) return 0;
+
+    const sites = await this.salesSiteModel.find({ enabled: { $ne: false } }, { name: 1 }).lean();
+    const operations = orders.map((order: any) => ({
+      updateOne: {
+        filter: { _id: order._id },
+        update: {
+          $set: {
+            assignedSite: this.siteForCountry(
+              order.norm?.country || order.raw?.receiverCountry || order.raw?.idCard || '',
+              sites,
+            ) || null,
+          },
+        },
+      },
+    }));
+    await this.orderModel.bulkWrite(operations);
+    this.logger.log(`已为 ${orders.length} 条历史订单回填站点归属`);
+    return orders.length;
+  }
+
+  /**
+   * 订单页页签的统计口径：保留用户正在使用的其它筛选条件，
+   * 但统计采集源时忽略当前采集源，统计站点时忽略当前站点，
+   * 这样页签既能反映当前工作流，也仍可用来切换维度。
+   */
+  private statsFilter(query: QueryDto, ignored: Array<'source' | 'site'> = []): Record<string, any> {
+    const filter: Record<string, any> = {};
+    const skip = new Set(ignored);
+    if (!skip.has('source') && query.source) filter.source = query.source;
+    if (!skip.has('site') && query.site) filter.assignedSite = query.site;
+    if (query.status) filter['norm.status'] = query.status;
+    if (query.salesSite) filter.salesSite = query.salesSite;
+    if (query.workflowStatus) filter.workflowStatus = query.workflowStatus;
+    if (query.matchStatus) filter.matchStatus = query.matchStatus;
+    if (query.country) filter['norm.country'] = query.country;
+    if (query.dateFrom || query.dateTo) {
+      filter.orderTime = {};
+      if (query.dateFrom) filter.orderTime.$gte = new Date(query.dateFrom);
+      if (query.dateTo) filter.orderTime.$lte = new Date(query.dateTo);
+    }
+    return filter;
+  }
+
+  async stats(query: QueryDto = {}) {
+    // 兼容字段上线前的历史订单：回填只发生一次，之后统计直接命中 assignedSite 索引。
+    await this.backfillMissingAssignedSites();
+    const baseFilter = this.statsFilter(query);
+    const sourceFilter = this.statsFilter(query, ['source']);
+    const siteFilter = this.statsFilter(query, ['site']);
     const bySourcePipeline: PipelineStage[] = [
+      { $match: sourceFilter },
       { $group: { _id: '$source', count: { $sum: 1 }, lastSeenAt: { $max: '$lastSeenAt' } } },
       { $sort: { count: -1 } },
     ];
 
     const since = new Date(Date.now() - 29 * 86400_000);
     const byDayPipeline: PipelineStage[] = [
-      { $match: { firstSeenAt: { $gte: since } } },
+      { $match: { ...baseFilter, firstSeenAt: { $gte: since } } },
       {
         $group: {
           _id: {
@@ -635,17 +693,24 @@ export class OrdersService {
     ];
 
     const byStatusPipeline: PipelineStage[] = [
+      { $match: baseFilter },
       { $group: { _id: { source: '$source', status: '$norm.status' }, count: { $sum: 1 } } },
       { $match: { '_id.status': { $nin: [null, ''] } } },
       { $sort: { count: -1 } },
       { $limit: 30 },
     ];
+    const bySitePipeline: PipelineStage[] = [
+      { $match: { ...siteFilter, assignedSite: { $nin: [null, ''] } } },
+      { $group: { _id: { site: '$assignedSite', source: '$source' }, count: { $sum: 1 } } },
+      { $sort: { count: -1 } },
+    ];
 
-    const [total, bySource, byDay, byStatus] = await Promise.all([
-      this.orderModel.countDocuments(),
+    const [total, bySource, byDay, byStatus, bySite] = await Promise.all([
+      this.orderModel.countDocuments(baseFilter),
       this.orderModel.aggregate(bySourcePipeline),
       this.orderModel.aggregate(byDayPipeline),
       this.orderModel.aggregate(byStatusPipeline),
+      this.orderModel.aggregate(bySitePipeline),
     ]);
 
     return {
@@ -658,6 +723,7 @@ export class OrdersService {
         status: s._id.status,
         count: s.count,
       })),
+      bySite: bySite.map((s) => ({ site: s._id.site, source: s._id.source, count: s.count })),
     };
   }
 
@@ -887,10 +953,17 @@ export class OrdersService {
   }
 
   async batchAutoEncode(query: QueryDto) {
+    const selectedIds = [...new Set((query.ids || []).map((id) => String(id || '').trim()).filter(Boolean))];
+    if (!selectedIds.length) throw new BadRequestException('请先勾选需要自动匹配的订单');
+    if (selectedIds.length > 500) throw new BadRequestException('单次最多自动匹配 500 条订单');
+
     const filter: any = {};
+    // 批量操作只能处理用户明确勾选的订单，避免因当前筛选范围过大而误处理历史数据。
+    filter._id = { $in: selectedIds };
     if (query.source) filter.source = query.source;
     if (query.status) filter['norm.status'] = query.status;
     if (query.salesSite) filter.salesSite = query.salesSite;
+    if (query.site) filter.assignedSite = query.site;
     if (query.workflowStatus) filter.workflowStatus = query.workflowStatus;
     if (query.matchStatus) filter.matchStatus = query.matchStatus;
     if (query.country) filter['norm.country'] = query.country;
@@ -909,28 +982,11 @@ export class OrdersService {
       ];
     }
 
-    // 与订单列表保持一致，只处理用户当前页，避免历史订单被无意重复重算。
-    const page = Math.max(1, Number(query.page) || 1);
-    const pageSize = Math.min(500, Math.max(1, Number(query.pageSize) || 20));
-    let orders: any[];
-    if (query.site) {
-      // 站点是由收货国家动态归属的，无法直接用单个数据库字段筛选；
-      // 先按其它条件取数，再按与列表一致的归属规则截取当前页。
-      const [sites, rows] = await Promise.all([
-        this.salesSiteModel.find({ enabled: { $ne: false } }, { name: 1 }).lean(),
-        this.orderModel.find(filter, { _id: 1, norm: 1, raw: 1 }).sort({ orderTime: -1, _id: -1 }).lean(),
-      ]);
-      orders = rows
-        .filter((row: any) => normalized(this.siteForCountry(row.norm?.country || row.raw?.receiverCountry || row.raw?.idCard || '', sites)) === normalized(query.site))
-        .slice((page - 1) * pageSize, page * pageSize);
-    } else {
-      orders = await this.orderModel
-        .find(filter, { _id: 1 })
-        .sort({ orderTime: -1, _id: -1 })
-        .skip((page - 1) * pageSize)
-        .limit(pageSize)
-        .lean();
-    }
+    const orders = await this.orderModel
+      .find(filter, { _id: 1 })
+      .sort({ orderTime: -1, _id: -1 })
+      .limit(selectedIds.length)
+      .lean();
     let encoded = 0;
     let unencoded = 0;
     let failed = 0;
@@ -1049,7 +1105,10 @@ export class OrdersService {
   async reprocess(source?: string) {
     const filter = source ? { source } : {};
     const docs = await this.orderModel.find(filter).lean();
-    const shippingRules = await this.shippingRuleModel.find({ enabled: { $ne: false } }).lean();
+    const [shippingRules, sites] = await Promise.all([
+      this.shippingRuleModel.find({ enabled: { $ne: false } }).lean(),
+      this.salesSiteModel.find({ enabled: { $ne: false } }, { name: 1 }).lean(),
+    ]);
     let changed = 0;
     const ops: any[] = [];
 
@@ -1066,6 +1125,7 @@ export class OrdersService {
         orderNo,
         orderTime: pickOrderTime(doc.raw, profile),
         salesSite,
+        assignedSite: this.siteForCountry(norm?.country || doc.raw?.receiverCountry || doc.raw?.idCard || '', sites) || null,
         norm,
         ...this.shippingTemplate(salesSite, doc.source, norm, buildItems(doc.raw, profile), shippingRules),
         items: buildItems(doc.raw, profile),

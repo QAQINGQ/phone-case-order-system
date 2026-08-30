@@ -43,8 +43,8 @@ export class OrdersController {
   }
 
   @Get('stats')
-  stats() {
-    return this.orders.stats();
+  stats(@Query() query: QueryDto) {
+    return this.orders.stats(query);
   }
 
   @Get('export')
@@ -73,7 +73,7 @@ export class OrdersController {
     return this.orders.transition(id, to);
   }
 
-  /** 按当前筛选条件批量重算订单编码（仅当前页） */
+  /** 按用户在订单页明确勾选的订单批量重算编码 */
   @Post('encode/auto/batch')
   batchAutoEncode(@Body() query: QueryDto) {
     return this.orders.batchAutoEncode(query);

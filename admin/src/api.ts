@@ -144,7 +144,7 @@ export const api = {
   facets: (source?: string) =>
     http.get<FacetResp>('/api/orders/facets', { params: { source } }).then((r) => r.data),
 
-  stats: () => http.get('/api/orders/stats').then((r) => r.data),
+  stats: (params: Record<string, any> = {}) => http.get('/api/orders/stats', { params }).then((r) => r.data),
 
   sources: () => http.get('/api/sources').then((r) => r.data),
 
@@ -282,6 +282,13 @@ export const api = {
       http.put('/api/image-match/config', body).then((r) => r.data),
     saveLocalGallery: (body: { rootPath: string; galleryName?: string; autoThreshold?: number; reviewThreshold?: number }) =>
       http.put('/api/image-match/local-gallery', body).then((r) => r.data),
+    pickLocalFolder: (initialPath?: string) => http.post('/api/image-match/pick-local-folder', { initialPath }).then((r) => r.data),
+    uploadAndConfirm: (orderId: string, file: File) => {
+      const form = new FormData();
+      form.append('orderId', orderId);
+      form.append('file', file);
+      return http.post('/api/image-match/upload-confirm', form, { timeout: 2 * 60_000 }).then((r) => r.data);
+    },
     startIndex: () => http.post('/api/image-match/index/start').then((r) => r.data),
     indexProgress: () => http.get('/api/image-match/index/progress').then((r) => r.data),
     cancelIndex: () => http.post('/api/image-match/index/cancel').then((r) => r.data),

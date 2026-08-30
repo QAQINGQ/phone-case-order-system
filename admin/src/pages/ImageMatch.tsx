@@ -37,6 +37,21 @@ function matchedFileName(relPath?: string | null): string {
   return relPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '';
 }
 
+/**
+ * 兼容早期已写入的候选数据：旧记录保存的是 similarity，当前接口保存 score。
+ * 统一在页面入口转换，避免旧候选被错误显示为 0.0%。
+ */
+function normalizeCandidate(candidate: any) {
+  return {
+    ...candidate,
+    score: Number(candidate?.score ?? candidate?.similarity ?? 0),
+  };
+}
+
+function normalizeCandidates(candidates: any[] | undefined | null) {
+  return (candidates || []).map(normalizeCandidate);
+}
+
 /** 匹配状态展示 */
 const MATCH_META: Record<string, { label: string; color: string }> = {
   pending: { label: '未处理', color: 'default' },
@@ -579,10 +594,10 @@ export default function ImageMatch() {
   );
 
   const openCandidates = useCallback(async (row: OrderRow) => {
-    setCandidateModal({ open: true, loading: true, row, candidates: row.matchCandidates || [] });
+    setCandidateModal({ open: true, loading: true, row, candidates: normalizeCandidates(row.matchCandidates) });
     try {
       const res = await api.imageMatch.candidates(row._id);
-      setCandidateModal({ open: true, loading: false, row, candidates: res.candidates || [] });
+      setCandidateModal({ open: true, loading: false, row, candidates: normalizeCandidates(res.candidates) });
     } catch (e: any) {
       setCandidateModal((m) => ({ ...m, loading: false }));
       message.error(e?.response?.data?.message || '加载候选失败');
@@ -600,7 +615,7 @@ export default function ImageMatch() {
     patchRowLocally(_id, {
       matchStatus: 'matched',
       matchImage: candidate.relPath,
-      matchSimilarity: candidate.score ?? candidateModal.row.matchSimilarity ?? null,
+      matchSimilarity: candidate.score ?? candidate.similarity ?? candidateModal.row.matchSimilarity ?? null,
       matchConfirmed: true,
       ...(encodeResult ? { encode: encodeResult.encode, encodeParts: encodeResult.parts, encodeStatus: encodeResult.encode ? 'encoded' : 'unencoded' } : {}),
     });
@@ -797,9 +812,11 @@ export default function ImageMatch() {
           const url = matchImageSrc(rel);
           if (!url) {
             return (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                待加载
-              </Typography.Text>
+              <Tooltip title={galleryHandle ? '图片文件已移动、被删除或浏览器没有读取权限' : '浏览器尚未获得当前图库的读取授权，请点击“浏览器兼容扫描”重新选择同一文件夹'}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {galleryHandle ? '图片不可读取' : '待授权'}
+                </Typography.Text>
+              </Tooltip>
             );
           }
           return (
@@ -1167,7 +1184,7 @@ export default function ImageMatch() {
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, minmax(150px, 1fr))', gap: 14 }}>
                 {candidateModal.candidates.map((c, idx) => {
                   const isCurrent = c.relPath === candidateModal.row?.matchImage;
-                  const score = c.score || 0;
+                  const score = Number(c.score ?? c.similarity ?? 0);
                   const scoreColor =
                     score >= 0.8 ? '#389e0d' : score >= 0.6 ? '#1677ff' : score >= 0.4 ? '#d46b08' : '#cf1322';
                   return (

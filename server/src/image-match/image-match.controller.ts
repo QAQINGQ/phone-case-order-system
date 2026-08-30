@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { Public } from '../auth/auth.guard';
 import { ImageMatchService } from './image-match.service';
@@ -32,6 +33,19 @@ export class ImageMatchController {
   @Put('local-gallery')
   localGallery(@Body() body: { rootPath?: string; galleryName?: string; autoThreshold?: number; reviewThreshold?: number }) {
     return this.service.configureLocalGallery(body);
+  }
+
+  /** 打开 Windows 原生文件夹选择器，返回用户选中的本地图路径。 */
+  @Post('pick-local-folder')
+  pickLocalFolder(@Body('initialPath') initialPath?: string) {
+    return this.service.pickLocalFolder(initialPath);
+  }
+
+  /** 上传人工指定的图片，保存至当前图库并直接确认给订单。 */
+  @Post('upload-confirm')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 15 * 1024 * 1024 } }))
+  uploadAndConfirm(@Body('orderId') orderId: string, @UploadedFile() file: any) {
+    return this.service.uploadAndConfirm(orderId, file);
   }
 
   /** 启动/继续本地图像索引后台任务 */

@@ -2,10 +2,12 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import sharp from 'sharp';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { createReadStream } from 'fs';
 import { promises as fs } from 'fs';
 import * as path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { ImageConfig, ImageConfigDocument, ImageIndex, ImageIndexDocument } from './image-match.schemas';
 import { EmbeddingService, cosineSimilarity } from './embedding.service';
 import { Order, OrderDocument } from '../orders/schemas/order.schema';
@@ -15,6 +17,9 @@ const FEATURE_VERSION = 3;
 const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp']);
 const DEFAULT_AUTO_THRESHOLD = 0.84;
 const DEFAULT_REVIEW_THRESHOLD = 0.45;
+const execFileAsync = promisify(execFile);
+// 当用户选择的图库为只读目录时，人工补图保存在服务自身可写目录，并以虚拟相对路径纳入同一图库。
+const ORDER_UPLOAD_PREFIX = '__order_uploads__/';
 /** 无 embedding（模型未就绪/加载失败）时回退旧特征，融合权重见 rankCandidate */
 
 /** 平均哈希：64 个 8bit 灰度值 → 取平均 → 每位 = 灰度 > 平均 ? 1 : 0，拼成 16 进制字符串 */
@@ -350,6 +355,128 @@ export class ImageMatchService {
     });
   }
 
+  /** 在运行本地后端的 Windows 电脑上打开原生文件夹选择器。 */
+  async pickLocalFolder(initialPath?: string) {
+    if (process.platform !== 'win32') {
+      throw new BadRequestException('文件夹选择器仅支持 Windows 本地部署环境');
+    }
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$dialog.Description = "选择本地图片图库文件夹"',
+      initialPath ? `$dialog.SelectedPath = '${String(initialPath).replace(/'/g, "''")}'` : '',
+      'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath }',
+    ].filter(Boolean).join('; ');
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-STA', '-Command', script],
+        { timeout: 5 * 60_000, windowsHide: false },
+      );
+      const rootPath = String(stdout || '').trim();
+      return { cancelled: !rootPath, rootPath };
+    } catch (error: any) {
+      throw new BadRequestException(`打开文件夹选择器失败：${error?.message || '未知错误'}`);
+    }
+  }
+
+  /**
+   * 将人工上传的图片保存到当前本地图根目录的“订单上传”子目录，
+   * 写入同一套索引并直接确认给当前订单。
+   */
+  async uploadAndConfirm(orderId: string, file: any) {
+    if (!file?.buffer || !file?.originalname) throw new BadRequestException('请选择需要上传的图片');
+    if (Number(file.size || 0) > 15 * 1024 * 1024) throw new BadRequestException('图片不能超过 15MB');
+
+    const cfg = await this.getConfig();
+    if (cfg.indexMode !== 'local' || !cfg.rootPath || !cfg.galleryId) {
+      throw new BadRequestException('请先选择并配置本地图库文件夹');
+    }
+    const sourceExt = path.extname(String(file.originalname)).toLowerCase();
+    const mimeExt: Record<string, string> = {
+      'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/bmp': '.bmp',
+    };
+    const ext = IMAGE_EXT.has(sourceExt) ? sourceExt : mimeExt[String(file.mimetype || '').toLowerCase()];
+    if (!ext || !IMAGE_EXT.has(ext)) throw new BadRequestException('仅支持 JPG、PNG、WEBP、GIF、BMP 图片');
+
+    const root = path.resolve(cfg.rootPath);
+    const originalBase = path.basename(String(file.originalname), sourceExt)
+      .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff.]+/g, '_')
+      .slice(0, 80) || '订单图片';
+    const fileName = `${originalBase}-${Date.now()}-${randomUUID().slice(0, 8)}${ext}`;
+    let absPath = path.join(root, '订单上传', fileName);
+    let relPath = path.relative(root, absPath).replace(/\\/g, '/');
+    let storedInFallback = false;
+    let storedInGalleryRoot = false;
+
+    try {
+      // 优先与用户图库保存在一起，便于用户在资源管理器内直接查看。
+      await fs.mkdir(path.dirname(absPath), { recursive: true });
+      await fs.writeFile(absPath, file.buffer);
+    } catch (error: any) {
+      // 某些图库（如受保护盘符、同步盘或只读共享目录）允许索引读取但禁止创建文件。
+      // 此时回退到应用自己的可写目录，仍写入当前图库的索引并可正常预览、匹配。
+      if (!['EPERM', 'EACCES', 'EROFS'].includes(String(error?.code || ''))) {
+        throw new BadRequestException(`图片写入失败：${error?.message || '无法创建上传目录'}`);
+      }
+      // 用户要求不创建子目录时，先直接尝试写入图库根目录。
+      absPath = path.join(root, fileName);
+      relPath = fileName;
+      try {
+        await fs.writeFile(absPath, file.buffer);
+        storedInGalleryRoot = true;
+        this.logger.warn(`图库不允许创建子目录，订单上传图片已直接保存至图库根目录：${absPath}`);
+      } catch (rootWriteError: any) {
+        // 若根目录也没有写权限，再兜底到应用自己的可写目录，保证上传功能不中断。
+        storedInFallback = true;
+        absPath = path.join(process.cwd(), '.data', 'order-uploads', cfg.galleryId, fileName);
+        relPath = `${ORDER_UPLOAD_PREFIX}${cfg.galleryId}/${fileName}`;
+        try {
+          await fs.mkdir(path.dirname(absPath), { recursive: true });
+          await fs.writeFile(absPath, file.buffer);
+        } catch (fallbackError: any) {
+          throw new BadRequestException(`图库根目录不可写，应用上传目录也不可写：${fallbackError?.message || rootWriteError?.message || '无法保存图片'}`);
+        }
+        this.logger.warn(`图库根目录不可写，订单上传图片已保存至应用目录：${absPath}`);
+      }
+    }
+
+    try {
+      const stat = await fs.stat(absPath);
+      const features = await imageFeaturesFromBuffer(file.buffer);
+      const embedding = await this.embeddingService.imageEmbedding(file.buffer);
+      await this.indexModel.updateOne(
+        { galleryId: cfg.galleryId, relPath },
+        {
+          $set: {
+            fileName,
+            absPath,
+            hash: features.hash,
+            hash16: features.hash16,
+            dHash: features.dHash,
+            gray16: features.gray16,
+            color16: features.color16,
+            embedding: embedding || [],
+            width: features.width,
+            height: features.height,
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            featureVersion: FEATURE_VERSION,
+          },
+        },
+        { upsert: true },
+      );
+      await this.confirmCandidate(orderId, relPath);
+      return { ok: true, orderId, relPath, fileName, storedInFallback, storedInGalleryRoot };
+    } catch (error: any) {
+      await fs.unlink(absPath).catch(() => undefined);
+      // 上传失败时给前端可操作的原因，同时把完整堆栈保留在后端控制台。
+      this.logger.error(`订单图片上传处理失败：${error?.message || error}`, error?.stack);
+      if (error instanceof BadRequestException || error instanceof NotFoundException) throw error;
+      throw new BadRequestException(`图片处理失败：${error?.message || '无法写入图库或生成图片特征'}`);
+    }
+  }
+
   // ---------- 旧浏览器句柄索引 ----------
 
   /**
@@ -564,21 +691,24 @@ export class ImageMatchService {
 
   // ---------- 匹配 ----------
 
-  private async matchHash(hash: string, maxDistance: number): Promise<MatchCandidate | null> {
+  /** 浏览器兼容扫描仅有平均哈希特征，也应保留多个候选，避免相同图片被“第一条”吞掉。 */
+  private async matchHashCandidates(hash: string, maxDistance: number, limit = 5): Promise<MatchCandidate[]> {
     const cfg = await this.getConfig();
     const rows = await this.indexModel
       .find(cfg.galleryId ? { galleryId: cfg.galleryId } : {})
       .select('relPath fileName hash')
       .lean()
       .exec();
-    let best: MatchCandidate | null = null;
+    const candidates: MatchCandidate[] = [];
     for (const r of rows) {
       const d = hamming(hash, r.hash);
-      if (d <= maxDistance && (!best || d < best.distance)) {
-        best = { relPath: r.relPath, fileName: r.fileName, distance: d, similarity: 1 - d / 64 };
-      }
+      if (d <= maxDistance) candidates.push({ relPath: r.relPath, fileName: r.fileName, distance: d, similarity: 1 - d / 64 });
     }
-    return best;
+    return candidates.sort((a, b) => a.distance - b.distance || a.relPath.localeCompare(b.relPath)).slice(0, limit);
+  }
+
+  private async matchHash(hash: string, maxDistance: number): Promise<MatchCandidate | null> {
+    return (await this.matchHashCandidates(hash, maxDistance, 1))[0] || null;
   }
 
   private rankCandidate(query: ImageFeatures, row: any, order?: any): RankedCandidate {
@@ -673,8 +803,9 @@ export class ImageMatchService {
     }
 
     const hash = grayToHash(await grayFromUrl(url));
-    const hit = await this.matchHash(hash, cfg.maxDistance);
-    return { hash, matched: !!hit, candidate: hit, maxDistance: cfg.maxDistance };
+    const candidates = await this.matchHashCandidates(hash, cfg.maxDistance);
+    const hit = candidates[0] || null;
+    return { hash, matched: !!hit, candidate: hit, candidates, maxDistance: cfg.maxDistance };
   }
 
   /** 根据订单 id 匹配并保存结果到订单 */
@@ -733,21 +864,28 @@ export class ImageMatchService {
     }
 
     const hash = grayToHash(await grayFromUrl(url));
-    const hit = await this.matchHash(hash, cfg.maxDistance);
+    const candidates = await this.matchHashCandidates(hash, cfg.maxDistance);
+    const hit = candidates[0] || null;
+    // 同一哈希下有多张图片时必须交给用户选择，不能悄悄把第一张写成已确认。
+    const status = hit && candidates.length === 1 ? 'matched' : hit ? 'review' : 'pending';
     await this.updateOrderMatch(orderId, {
       matchHash: hash,
-      matchStatus: hit ? 'matched' : 'pending',
-      matchImage: hit?.relPath || null,
+      matchStatus: status,
+      matchImage: status === 'matched' ? hit?.relPath || null : null,
       matchSimilarity: hit ? hit.similarity : null,
-      matchCandidates: hit ? [hit] : [],
+      matchCandidates: candidates,
       matchSource: 'legacy_ahash',
-      matchConfirmed: !!hit,
+      matchConfirmed: status === 'matched',
       matchedAt: new Date(),
     });
     return {
       orderId,
-      matched: !!hit,
+      matched: status === 'matched',
+      review: status === 'review',
+      status,
       candidate: hit,
+      candidates,
+      score: hit?.similarity ?? null,
       hash,
       maxDistance: cfg.maxDistance,
     };
@@ -872,6 +1010,8 @@ export class ImageMatchService {
     await this.updateOrderMatch(orderId, {
       matchStatus: 'review',
       matchConfirmed: false,
+      matchImage: null,
+      matchSimilarity: null,
       matchConfirmedAt: null,
       matchedAt: new Date(),
     });
@@ -881,8 +1021,16 @@ export class ImageMatchService {
   async resolveLocalImage(relPath: string) {
     const cfg = await this.getConfig();
     if (cfg.indexMode !== 'local' || !cfg.rootPath) throw new BadRequestException('未启用本地图库模式');
-    const root = path.resolve(cfg.rootPath);
-    const absPath = path.resolve(root, relPath || '');
+    const requestedPath = String(relPath || '').replace(/\\/g, '/');
+    let root = path.resolve(cfg.rootPath);
+    let relativePath = requestedPath;
+    if (requestedPath.startsWith(ORDER_UPLOAD_PREFIX)) {
+      const prefix = `${ORDER_UPLOAD_PREFIX}${cfg.galleryId}/`;
+      if (!requestedPath.startsWith(prefix)) throw new BadRequestException('非法上传图片路径');
+      root = path.resolve(process.cwd(), '.data', 'order-uploads', cfg.galleryId);
+      relativePath = requestedPath.slice(prefix.length);
+    }
+    const absPath = path.resolve(root, relativePath);
     const relative = path.relative(root, absPath);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
       throw new BadRequestException('非法图片路径');
