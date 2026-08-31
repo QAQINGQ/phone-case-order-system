@@ -29,6 +29,7 @@ import {
   HolderOutlined,
   FolderOpenOutlined,
   UploadOutlined,
+  DownOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import type { ColumnsType, ColumnType } from 'antd/es/table';
@@ -54,6 +55,25 @@ function saveImageMatchGalleryHandle(id: string, handle: any): Promise<void> {
       tx.objectStore(IMAGE_MATCH_IDB_STORE).put(handle, id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+
+/** 读取当前浏览器此前授权过的图库目录；不同浏览器的授权彼此独立。 */
+function getImageMatchGalleryHandle(id: string): Promise<any | null> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(IMAGE_MATCH_IDB_NAME, 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(IMAGE_MATCH_IDB_STORE)) {
+        request.result.createObjectStore(IMAGE_MATCH_IDB_STORE);
+      }
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const tx = request.result.transaction(IMAGE_MATCH_IDB_STORE, 'readonly');
+      const getRequest = tx.objectStore(IMAGE_MATCH_IDB_STORE).get(id);
+      getRequest.onsuccess = () => resolve(getRequest.result || null);
+      getRequest.onerror = () => reject(getRequest.error);
     };
   });
 }
@@ -145,6 +165,16 @@ const countryLabel = (value: unknown) => {
 
 const rawItemOf = (row: OrderRow) => row.raw?.goodsList?.[0] || row.raw?.orders?.[0] || row.raw?.items?.[0] || row.items?.[0] || {};
 const rawText = (value: unknown) => value == null ? '' : String(value).trim();
+/** 规格通常用逗号或斜杠分隔颜色、机型等属性，保留分隔符并在其后换行展示。 */
+const formatSpecification = (value: string) => {
+  if (!value) return '—';
+  return value.split(/([,，/／])/).map((part, index) => (
+    <span key={`${part}-${index}`}>
+      {part}
+      {/[,，/／]/.test(part) && <br />}
+    </span>
+ ));
+};
 const formatOrderDate = (value: unknown) => {
   const text = rawText(value);
   return text && dayjs(text).isValid() ? dayjs(text).format('YYYY-MM-DD HH:mm') : (text || '—');
@@ -196,16 +226,6 @@ const WORKFLOW_COLORS: Record<string, string> = {
   done: 'green',
   exception: 'red',
 };
-/** 每个状态允许流转到的下一状态（人工触发） */
-const WORKFLOW_NEXT: Record<string, string[]> = {
-  pending_review: ['pending_design'],
-  pending_design: ['pending_push'],
-  pending_push: ['pushed'],
-  pushed: ['done'],
-  done: [],
-  exception: ['pending_review', 'pending_design', 'pending_push'],
-};
-
 interface ColumnMeta {
   key: string; // 形如 norm.xxx / raw.aaa.bbb / item.xxx / __source / __orderNo
   label: string;
@@ -408,22 +428,25 @@ export default function Orders() {
   }, [rows, visibleKeys, loading, getHScrollBody]);
 
   useEffect(() => {
-    Promise.all([api.stats({
-      source: source || undefined,
-      site: site || undefined,
+    // 采集源数量不受当前来源/站点标签影响；站点数量只随来源变化，避免其它标签被误显示为 0。
+    const sharedStatsFilters = {
       status: status || undefined,
       salesSite: salesSite || undefined,
       workflowStatus: workflowStatus || undefined,
       country: country || undefined,
       dateFrom: range?.[0] ? range[0].startOf('day').toISOString() : undefined,
       dateTo: range?.[1] ? range[1].endOf('day').toISOString() : undefined,
-    }), api.master.salesSites.list()])
-      .then(([stats, sites]) => {
-        setSources((stats.bySource || []).map((x: any) => x.source));
-        setSourceCounts(Object.fromEntries((stats.bySource || []).map((x: any) => [x.source, x.count])));
+    };
+    Promise.all([
+      api.stats(sharedStatsFilters),
+      api.stats({ ...sharedStatsFilters, source: source || undefined }),
+      api.master.salesSites.list(),
+    ])
+      .then(([sourceStats, siteStats, sites]) => {
+        setSources((current) => [...new Set([...current, ...(sourceStats.bySource || []).map((x: any) => x.source)])]);
+        setSourceCounts(Object.fromEntries((sourceStats.bySource || []).map((x: any) => [x.source, x.count])));
         const counts: Record<string, number> = {};
-        for (const item of stats.bySite || []) {
-          if (source && item.source !== source) continue;
+        for (const item of siteStats.bySite || []) {
           counts[item.site] = (counts[item.site] || 0) + Number(item.count || 0);
         }
         setSiteCounts(counts);
@@ -758,6 +781,14 @@ export default function Orders() {
     try {
       const config = await api.imageMatch.config();
       setImageIndexPath(config.rootPath || '');
+      // 浏览器兼容索引没有可供后端读取的真实路径，预览必须恢复本浏览器保存的目录句柄。
+      if (config.indexMode === 'browser' && config.galleryId) {
+        const handle = await getImageMatchGalleryHandle(config.galleryId).catch(() => null);
+        if (handle) {
+          setBrowserGalleryHandle(handle);
+          setImageIndexPath(`浏览器目录：${config.galleryName || handle.name}`);
+        }
+      }
       if (!config.indexed) {
         setImagePicker((current) => ({ ...current, loading: false }));
         return;
@@ -1041,6 +1072,7 @@ export default function Orders() {
             value={value}
             placeholder={`点击选择${label}`}
             aria-label={`修改${label}`}
+            suffix={<DownOutlined style={{ color: '#8c8c8c', fontSize: 10 }} />}
             style={{ cursor: 'pointer', width: '100%', background: value ? '#f0f7ff' : '#fff', borderColor: value ? '#91caff' : undefined }}
             onClick={() => key === 'imageFileName' ? openImagePicker(row) : openInlineEncodeEdit(row, key)}
           />
@@ -1081,6 +1113,8 @@ export default function Orders() {
         placeholder={`搜索${label}`}
         options={options}
         filterOption={fuzzyOptionFilter}
+        popupMatchSelectWidth={420}
+        listHeight={320}
         style={{ width: '100%' }}
         onChange={(next) => saveInlineEncodePart(row, key, next || '')}
         onBlur={() => !quickOptionsLoading && setInlineEncodeEdit(null)}
@@ -1122,8 +1156,13 @@ export default function Orders() {
   const columns: ColumnsType<OrderRow> = useMemo(() => {
     const labelStyle = { color: '#8c8c8c', fontSize: 12, whiteSpace: 'nowrap' as const };
     const sectionStyle = { minWidth: 0, display: 'flex', flexDirection: 'column' as const, gap: 5 };
-    // 表头与每条订单复用同一套自适应网格，窄屏时会自然换行但不会重复显示分类标题。
-    const overviewGridStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px 18px' };
+    // 固定八个业务列。空数据时 Table 不会再按标题文字长度压缩并打乱表头位置。
+    const overviewGridStyle = {
+      display: 'grid',
+      gridTemplateColumns: 'minmax(260px, 2fr) repeat(7, minmax(150px, 1fr))',
+      minWidth: 1310,
+      gap: '12px 18px',
+    };
     const encodeField = (row: OrderRow, key: string, label: string) => (
       <div style={{ display: 'grid', gridTemplateColumns: '50px minmax(0, 1fr)', alignItems: 'center', gap: 5 }}>
         <span style={labelStyle}>{label}</span>
@@ -1133,13 +1172,13 @@ export default function Orders() {
     return [{
       title: (
         <div style={overviewGridStyle}>
-          <span style={{ gridColumn: 'span 2' }}>商品信息</span>
+          <span>商品信息</span>
           <span>订单时间</span>
           <span>平台与状态</span>
           <span>原始编码与规格</span>
           <span>匹配编码（四/五段）</span>
           <span>收件信息</span>
-          <span>工厂与快递</span>
+          <span>快递面单</span>
           <span>操作</span>
         </div>
       ),
@@ -1161,10 +1200,11 @@ export default function Orders() {
         const outerId = rawText(isObrase ? (item.sourceOutSkuId || item.outerIid || item.outerSkuId || row.items?.[0]?.skuCode) : (item.outerId || row.items?.[0]?.skuCode));
         const specification = rawText(isObrase ? (item.skuPropertiesName || row.items?.[0]?.sku) : (item.specification || row.items?.[0]?.sku));
         const image = rawText(isObrase ? (item.picPath || row.items?.[0]?.image) : (item.skuImage || row.items?.[0]?.image));
-        const workflow = WORKFLOW_NEXT[row.workflowStatus] || [];
+        const currentWorkflow = row.workflowStatus || 'pending_review';
+        const canMoveToDesign = currentWorkflow === 'pending_review';
         return (
           <div style={{ ...overviewGridStyle, padding: '4px 0' }}>
-            <div style={{ ...sectionStyle, gridColumn: 'span 2' }}>
+            <div style={sectionStyle}>
               <div style={{ display: 'flex', gap: 10, minWidth: 0 }}>
                 {image ? (
                   <Image
@@ -1199,7 +1239,7 @@ export default function Orders() {
 
             <div style={sectionStyle}>
               <Typography.Text style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.45 }}>编码：{outerId || '—'}</Typography.Text>
-              <Typography.Text style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.45 }}>规格：{specification || '—'}</Typography.Text>
+              <Typography.Text style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.45 }}>规格：{formatSpecification(specification)}</Typography.Text>
             </div>
 
             <div style={sectionStyle}>
@@ -1224,10 +1264,19 @@ export default function Orders() {
             </div>
 
             <div style={sectionStyle}>
-              <Tag color={WORKFLOW_COLORS[row.workflowStatus] || 'default'}>{WORKFLOW_LABELS[row.workflowStatus] || row.workflowStatus || '待审核'}</Tag>
-              {workflow.length > 0 && <Select size="small" placeholder="流转" value={undefined} onChange={(to: string) => doTransition(row, to)} options={workflow.map((value) => ({ value, label: WORKFLOW_LABELS[value] }))} />}
+              <Select
+                size="small"
+                value={canMoveToDesign ? undefined : currentWorkflow}
+                placeholder={canMoveToDesign ? (WORKFLOW_LABELS[currentWorkflow] || currentWorkflow) : undefined}
+                disabled={!canMoveToDesign}
+                onChange={(to: string) => {
+                  if (to !== currentWorkflow) void doTransition(row, to);
+                }}
+                options={canMoveToDesign
+                  ? [{ value: 'pending_design', label: WORKFLOW_LABELS.pending_design }]
+                  : [{ value: currentWorkflow, label: WORKFLOW_LABELS[currentWorkflow] || currentWorkflow }]}
+              />
               <Space size={2} wrap>
-                <Button size="small" type="link" loading={encoding} onClick={() => autoEncode(row)}>自动匹配</Button>
                 <Popconfirm title="将订单原始机型写入当前工厂机型的兼容机型？" okText="确认维护" cancelText="取消" onConfirm={() => learnCompatibleModelForRow(row)}>
                   <Button size="small" type="link" disabled={!row.encodeParts?.material || !row.encodeParts?.model}>维护兼容</Button>
                 </Popconfirm>
@@ -1325,7 +1374,7 @@ export default function Orders() {
           >
             全部（{workflowTotal}）
           </Button>
-          {['pending_review', 'pending_design', 'pending_push', 'pushed', 'done'].map((value) => (
+          {['pending_review', 'pending_design'].map((value) => (
             <Button
               key={value}
               type={workflowStatus === value ? 'primary' : 'default'}
@@ -1337,44 +1386,6 @@ export default function Orders() {
               {WORKFLOW_LABELS[value]}（{workflowCounts.get(value) || 0}）
             </Button>
           ))}
-        </Space>
-        <Space>
-          <Select
-            style={{ width: 120 }}
-            value={exportMode}
-            onChange={setExportMode}
-            options={[
-              { value: 'order', label: '导出按订单' },
-              { value: 'item', label: '导出按商品' },
-            ]}
-          />
-          <Button
-            icon={<DownloadOutlined />}
-            onClick={() =>
-              api.exportCsv({ source: source || undefined, status, country, mode: exportMode })
-            }
-          >
-            导出 CSV
-          </Button>
-          <Button icon={<ReloadOutlined />} onClick={load} />
-          <Popconfirm
-            title="用当前字段画像重算历史数据？"
-            description="修正图片地址、标准化字段等，无需重新采集"
-            onConfirm={async () => {
-              setLoading(true);
-              try {
-                const res = await api.reprocess(source || undefined);
-                message.success(`已重处理 ${res?.processed ?? 0} 条`);
-                load();
-              } catch (e: any) {
-                message.error(e?.response?.data?.message || '重处理失败');
-              } finally {
-                setLoading(false);
-              }
-            }}
-          >
-            <Button>重处理数据</Button>
-          </Popconfirm>
         </Space>
       </div>
 
@@ -1391,7 +1402,8 @@ export default function Orders() {
         }}
         items={[
           { key: '__all_sources__', label: `全部采集源（${Object.values(sourceCounts).reduce((sum, count) => sum + count, 0)}）` },
-          ...sources.map((key) => ({ key, label: `${sourceLabel(key)}（${sourceCounts[key] || 0}）` })),
+          ...[...new Set([...Object.keys(SOURCE_META), ...sources])]
+            .map((key) => ({ key, label: `${sourceLabel(key)}（${sourceCounts[key] || 0}）` })),
         ]}
         style={{ marginBottom: 4 }}
       />
@@ -1409,43 +1421,6 @@ export default function Orders() {
         style={{ marginBottom: 12 }}
       />
       <Space wrap style={{ marginBottom: 14 }}>
-        <Select
-          style={{ width: 160 }}
-          placeholder="订单状态"
-          allowClear
-          value={status}
-          onChange={(v) => {
-            const [facetSource, facetStatus] = String(v || '').split('::');
-            // 在“全部采集源”下选择状态时，同时限定其来源，避免同名中文状态混在一起。
-            if (facetStatus) {
-              setSource(facetSource);
-              setSite('');
-            }
-            setStatus(facetStatus || v);
-            setPage(1);
-          }}
-          options={(facets?.status || []).map((s) => ({
-            value: s.source ? `${s.source}::${s.value}` : s.value,
-            // 全部来源下加来源前缀，避免不同系统的同义状态看起来完全相同。
-            label: `${platformStatus(s.value).label}${s.source ? ` · ${sourceLabel(s.source)}` : ''} (${s.count})`,
-          }))}
-        />
-        <Select
-          style={{ width: 160 }}
-          placeholder="国家地区"
-          allowClear
-          showSearch
-          value={country}
-          onChange={(v) => {
-            setCountry(v);
-            setPage(1);
-          }}
-          options={(facets?.country || []).map((s) => ({
-            value: s.value,
-            // value 保留原始英文/多鸿原始国家值，展示层转换为中文名称。
-            label: `${countryLabel(s.value)} (${s.count})`,
-          }))}
-        />
         <Input.Search
           style={{ width: 260 }}
           placeholder="搜索订单号或任意字段内容"
@@ -1462,9 +1437,6 @@ export default function Orders() {
           }}
           placeholder={['下单开始日期', '下单结束日期']}
         />
-      </Space>
-
-      <Space wrap style={{ marginBottom: 12 }}>
         <Select
           style={{ width: 200 }}
           placeholder="原始销售店铺"
