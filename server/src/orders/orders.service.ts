@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage } from 'mongoose';
 import { Order, OrderDocument } from './schemas/order.schema';
+import { ProductSkuEncodingRule, ProductSkuEncodingRuleDocument } from './schemas/product-sku-encoding-rule.schema';
 import { Source, SourceDocument } from '../sources/source.schema';
 import {
   FactoryProductSpec,
@@ -69,9 +70,19 @@ export const WORKFLOW_TRANSITIONS: Record<string, string[]> = {
 };
 
 // 面单模板是订单的独立字段，不再拼进生产编码。多鸿订单额外以前置工厂编码开头。
-const ENCODE_PART_KEYS = ['factoryCode', 'material', 'model', 'color', 'imageFileName', 'shippingTemplate'] as const;
+const ENCODE_PART_KEYS = ['factoryCode', 'material', 'model', 'color', 'imageFileName', 'giftMaterial', 'shippingTemplate'] as const;
 type EncodePartKey = typeof ENCODE_PART_KEYS[number];
 type EncodeParts = Record<EncodePartKey, string>;
+type ProductRuleParts = Pick<EncodeParts, 'material' | 'model' | 'color' | 'imageFileName' | 'giftMaterial'>;
+
+type MaterialLengthCheck = {
+  sourceCode: string;
+  codeLetterCount: number;
+  materialName: string;
+  materialChineseCount: number;
+  matched: boolean | null;
+  confirmed: boolean;
+};
 
 const COUNTRY_SITE_LABELS: Array<{ site: string; countries: string[] }> = [
   { site: '美国站点', countries: ['unitedstates', 'usa', 'us', '美国'] },
@@ -194,6 +205,15 @@ function splitSkuProperties(value: unknown): { model: string; color: string } {
   };
 }
 
+/**
+ * 汉森规格形如“Black + Lanyard, iPhone 12 Pro”：加号后的首段是赠品材质编码。
+ * 只截取到下一个中英文逗号，避免将机型等后续规格误并入赠品编码。
+ */
+function hansenGiftMaterialCode(value: unknown): string {
+  const match = String(value || '').match(/\+\s*([^,，]+)/);
+  return String(match?.[1] || '').trim();
+}
+
 /** 同一平台在不同采集源的名称可能不同，例如 temu_semi 与 TEMU。 */
 function platformKeys(value: unknown): string[] {
   const key = normalized(value);
@@ -235,6 +255,7 @@ export class OrdersService {
 
   constructor(
     @InjectModel(Order.name) private readonly orderModel: Model<OrderDocument>,
+    @InjectModel(ProductSkuEncodingRule.name) private readonly productSkuEncodingRuleModel: Model<ProductSkuEncodingRuleDocument>,
     @InjectModel(Source.name) private readonly sourceModel: Model<SourceDocument>,
     @InjectModel(ShippingTemplateRule.name)
     private readonly shippingRuleModel: Model<ShippingTemplateRuleDocument>,
@@ -336,13 +357,22 @@ export class OrdersService {
 
     const keys = [...staged.keys()];
     const existing = await this.orderModel
-      .find({ source, dedupKey: { $in: keys } }, { dedupKey: 1, contentHash: 1 })
+      .find({ source, dedupKey: { $in: keys } }, { dedupKey: 1, contentHash: 1, items: 1 })
       .lean();
-    const existingMap = new Map(existing.map((doc) => [doc.dedupKey, doc.contentHash]));
+    const existingMap = new Map(existing.map((doc: any) => [doc.dedupKey, doc]));
 
     const ops: any[] = [];
     for (const item of staged.values()) {
-      const prevHash = existingMap.get(item.dedupKey);
+      const previous: any = existingMap.get(item.dedupKey);
+      const prevHash = previous?.contentHash;
+      // 插件重复采集时，源商品字段以新数据为准；已确认图片、候选和编码按稳定子单号保留。
+      const previousItems = new Map((previous?.items || []).map((row: any) => [String(row?.itemId || '').trim(), row]));
+      const mergedItems = item.items.map((next: any) => {
+        const old = previousItems.get(String(next?.itemId || '').trim());
+        if (!old) return next;
+        const processing = ['matchHash', 'matchStatus', 'matchImage', 'matchSimilarity', 'matchCandidates', 'matchConfidenceGap', 'matchSource', 'matchConfirmed', 'matchConfirmedAt', 'matchedAt', 'matchNegativeSamples', 'matchRejectedImages', 'encode', 'encodeParts', 'encodeMatch', 'encodeStatus'];
+        return { ...next, ...Object.fromEntries(processing.filter((key) => old[key] !== undefined).map((key) => [key, old[key]])) };
+      });
       const base = {
         source,
         orderNo: item.orderNo,
@@ -350,8 +380,8 @@ export class OrdersService {
         salesSite: item.salesSite,
         assignedSite: this.siteForCountry(item.norm?.country || item.raw?.receiverCountry || item.raw?.idCard || '', sites) || null,
         norm: item.norm,
-        ...this.shippingTemplate(item.salesSite, source, item.norm, item.items, shippingRules),
-        items: item.items,
+        ...this.shippingTemplate(item.salesSite, source, item.norm, mergedItems, shippingRules),
+        items: mergedItems,
         pageUrl: dto.pageUrl || '',
         apiUrl: dto.apiUrl || '',
         collectMode: dto.collectMode || 'intercept',
@@ -473,9 +503,12 @@ export class OrdersService {
       ];
     }
 
-    const sortField = query.sortBy || 'orderTime';
+    // 订单处理优先级以实际付款时间为准；缺少付款时间的历史订单再按下单时间兜底。
+    const sortField = query.sortBy || 'norm.payTime';
     const sortDir = query.sortOrder === 'asc' ? 1 : -1;
-    const sort: any = { [sortField]: sortDir, _id: -1 };
+    const sort: any = sortField === 'norm.payTime'
+      ? { 'norm.payTime': sortDir, orderTime: sortDir, _id: -1 }
+      : { [sortField]: sortDir, _id: -1 };
 
     const [items, total] = await Promise.all([
       this.orderModel
@@ -794,11 +827,14 @@ export class OrdersService {
     const keys: EncodePartKey[] = source === 'obrase'
       ? ['factoryCode', 'material', 'model', 'color', 'imageFileName']
       : ['material', 'model', 'color', 'imageFileName'];
-    return keys.some((key) => Boolean(parts[key])) ? keys.map((key) => parts[key]).join('-') : null;
+    const values = keys.map((key) => key === 'imageFileName'
+      ? [parts.imageFileName, parts.giftMaterial].filter(Boolean).join('★')
+      : parts[key]);
+    return values.some(Boolean) ? values.join('-') : null;
   }
 
   private emptyEncodeParts(): EncodeParts {
-    return { factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '' };
+    return { factoryCode: '', material: '', model: '', color: '', imageFileName: '', giftMaterial: '', shippingTemplate: '' };
   }
 
   private countrySiteName(country: unknown): string {
@@ -824,29 +860,93 @@ export class OrdersService {
     return directSite?.name || this.countrySiteName(country);
   }
 
-  private primaryRawItem(order: any): any {
+  private primaryRawItem(order: any, index = 0): any {
     const raw = order.raw || {};
-    return raw.goodsList?.[0] || raw.orders?.[0] || raw.items?.[0] || raw.orderItems?.[0] || raw.productList?.[0] || {};
+    return raw.goodsList?.[index] || raw.orders?.[index] || raw.items?.[index] || raw.orderItems?.[index] || raw.productList?.[index] || {};
+  }
+
+  /**
+   * 商品 SKU 是可复用编码规则的业务主键。
+   * 同一平台的不同店铺可能存在相同商品 ID，因此店铺也必须参与识别。
+   */
+  private productRuleIdentity(order: any, itemIndex: number, rawItem?: any, item?: any) {
+    const raw = rawItem || this.primaryRawItem(order, itemIndex);
+    const currentItem = item || order.items?.[itemIndex] || {};
+    const isObrase = order.source === 'obrase';
+    const salesSite = String(order.salesSite || order.norm?.shop || order.raw?.shopName || order.raw?.platformShopName || '').trim();
+    const productId = String(isObrase
+      ? (raw.numIid || currentItem.itemId)
+      : (raw.id || currentItem.itemId)
+      || '').trim();
+    const skuId = String(isObrase
+      ? (raw.skuId || currentItem.skuId)
+      : (raw.platformSkuId || currentItem.skuId)
+      || '').trim();
+    // 少数历史订单没有店铺字段，仍可按平台 + 商品ID + SKUID 复用；新订单有店铺时会更严格隔离。
+    if (!order.source || !productId || !skuId) return null;
+    return { source: String(order.source), salesSite, productId, skuId };
+  }
+
+  /** 当前订单的原始材质编码。多鸿与汉森字段不同，统一到一个用于校验的字符串。 */
+  private materialSourceCode(order: any, rawItem: any, item: any): string {
+    if (order.source === 'obrase') {
+      return String(rawItem?.sourceOutSkuId || rawItem?.outerIid || rawItem?.outerSkuId || item?.skuCode || '').trim();
+    }
+    return String(rawItem?.outerId || rawItem?.mappingSkuCode || item?.skuCode || '').trim();
+  }
+
+  /** 中文材质名的字数应与海外平台材质编码中的字母数一致；未取到任一侧时不做异常判断。 */
+  private materialLengthCheck(sourceCode: unknown, materialName: unknown, confirmed = false): MaterialLengthCheck {
+    const code = String(sourceCode || '').trim();
+    const name = String(materialName || '').trim();
+    const codeLetterCount = (code.match(/[A-Za-z]/g) || []).length;
+    const materialChineseCount = (name.match(/[\u3400-\u9fff]/g) || []).length;
+    return {
+      sourceCode: code,
+      codeLetterCount,
+      materialName: name,
+      materialChineseCount,
+      matched: codeLetterCount && materialChineseCount ? codeLetterCount === materialChineseCount : null,
+      confirmed,
+    };
+  }
+
+  private productRuleParts(parts: EncodeParts): ProductRuleParts {
+    return {
+      material: parts.material || '',
+      model: parts.model || '',
+      color: parts.color || '',
+      imageFileName: parts.imageFileName || '',
+      giftMaterial: parts.giftMaterial || '',
+    };
   }
 
   /**
    * 订单编码采用可解释的主数据检索：编码精确命中 → 机型/兼容机型评分 → 颜色别名 → 已匹配图片 → 面单模板。
    * 词义差异由兼容机型和颜色别名承接，避免让不可控的大模型直接决定生产字段。
    */
-  async autoEncode(id: string) {
+  async autoEncode(id: string, itemId?: string) {
     const order = await this.orderModel.findById(id).lean();
     if (!order) throw new NotFoundException('订单不存在');
     const parts = this.emptyEncodeParts();
-    const rawItem = this.primaryRawItem(order);
-    const item = order.items?.[0] || {};
+    // 新数据始终以子单为处理单元；未传 itemId 的旧调用自动落到第一件，兼容历史接口。
+    const resolvedItemId = itemId || String(order.items?.[0]?.itemId || '').trim() || undefined;
+    const itemIndex = resolvedItemId ? (order.items || []).findIndex((item: any) => String(item?.itemId || '') === resolvedItemId) : 0;
+    if (itemIndex < 0) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const rawItem = this.primaryRawItem(order, itemIndex);
+    const item = order.items?.[itemIndex] || {};
     const isObrase = order.source === 'obrase';
+    const ruleIdentity = this.productRuleIdentity(order, itemIndex, rawItem, item);
     // 汉森使用 outerId；多鸿优先 sourceOutSkuId，缺失时改用 outerIid / outerSkuId。
     // 同时保留所有候选串参与材质判断，兼容前后带随机内容的 SKU。
     const materialSources = isObrase
       ? [rawItem.sourceOutSkuId, rawItem.outerIid, rawItem.outerSkuId, item.skuId, item.skuCode]
       : [rawItem.outerId, rawItem.mappingSkuCode, item.skuCode];
     const outerId = materialSources.map((value) => String(value || '').trim()).find(Boolean) || '';
+    const materialSourceCode = this.materialSourceCode(order, rawItem, item);
     const propertyParts = splitSkuProperties(rawItem.skuPropertiesName || item.sku || '');
+    const currentSpecification = String((isObrase ? (rawItem.skuPropertiesName || item.sku) : (rawItem.specification || item.sku)) || '').trim();
+    const giftMaterialCode = isObrase ? '' : hansenGiftMaterialCode(currentSpecification);
     const modelCode = isObrase
       ? propertyParts.model
       : String(rawItem.modelCode || item.modelCode || '').trim();
@@ -856,13 +956,21 @@ export class OrdersService {
     const country = String(order.norm?.country || order.raw?.receiverCountry || '').trim();
     const platform = String(order.raw?.platformType || order.norm?.channel || order.source || '').trim();
 
-    const [sites, materials, shippingRules] = await Promise.all([
+    const [sites, materials, giftMaterials, shippingRules, confirmedRule] = await Promise.all([
       this.salesSiteModel.find({ enabled: { $ne: false } }).lean(),
-      this.materialModel.find({ enabled: { $ne: false } }).lean(),
+      this.materialModel.find({ enabled: { $ne: false }, $or: [{ type: 'material' }, { type: { $exists: false } }] }).lean(),
+      this.materialModel.find({ enabled: { $ne: false }, type: 'gift' }).lean(),
       this.shippingRuleModel.find({ enabled: { $ne: false } }).lean(),
+      ruleIdentity ? this.productSkuEncodingRuleModel.findOne(ruleIdentity).lean() : Promise.resolve(null),
     ]);
     const siteLabel = this.siteForCountry(country, sites);
     const site = sites.find((row: any) => normalized(row.name) === normalized(siteLabel)) || null;
+    // 同一 SKU 的原始编码或规格发生变化时，不可静默复用旧人工规则；回退自动匹配并等待再次确认。
+    const ruleChanged = Boolean(confirmedRule && (
+      (String((confirmedRule as any).originalCode || '').trim() && normalized((confirmedRule as any).originalCode) !== normalized(materialSourceCode))
+      || (String((confirmedRule as any).specification || '').trim() && normalized((confirmedRule as any).specification) !== normalized(currentSpecification))
+    ));
+    const applicableRule = confirmedRule && !ruleChanged ? confirmedRule : null;
     const factory = site?.factoryId
       ? await this.factoryModel.findById(site.factoryId, { code: 1 }).lean()
       : null;
@@ -873,19 +981,28 @@ export class OrdersService {
     const upperOuterId = materialText.toUpperCase();
     const outerTokens = upperOuterId.split(/[^A-Z0-9]+/).filter((value) => /[A-Z]/.test(value));
     const normalizedMaterialText = normalized(materialText);
-    const materialMatches = materials.filter((row: any) => {
+    const materialMatches = applicableRule ? [] : materials.filter((row: any) => {
       const codes = [row.code, ...(row.codeAliases || [])].map((value) => String(value).toUpperCase());
       const names = [row.name, ...(row.aliases || [])].map(normalized).filter((value) => value.length >= 2);
       return codes.some((code) => outerTokens.includes(code) || upperOuterId.includes(code))
         || names.some((name) => normalizedMaterialText.includes(name));
     });
-    const material = materialMatches[0] || null;
-    if (material) parts.material = material.name;
+    let material: any = materialMatches[0] || null;
+    if (applicableRule) {
+      // 人工确认的商品规则优先于文本猜测；工厂和面单不在这里套用，仍按当前国家/站点重算。
+      const ruleParts = (applicableRule as any).parts || {};
+      for (const key of ['material', 'model', 'color', 'imageFileName', 'giftMaterial'] as const) parts[key] = String(ruleParts[key] || '').trim();
+      material = parts.material
+        ? materials.find((row: any) => String(row.name) === parts.material) || null
+        : null;
+    } else if (material) {
+      parts.material = material.name;
+    }
 
     let selectedSpec: any = null;
     let selectedModelScore = 0;
     let selectedColorScore = 0;
-    if (site?.factoryId && materialMatches.length) {
+    if (!applicableRule && site?.factoryId && materialMatches.length) {
       const specs = await this.specModel.find({
         factoryId: site.factoryId,
         materialId: { $in: materialMatches.map((row: any) => row._id) },
@@ -914,11 +1031,22 @@ export class OrdersService {
       }
     }
 
+    // 汉森赠品不参与产品规格匹配，仅按“+”后的赠品编码在独立赠品主数据中精确检索。
+    // 赠品材质作为图片段的第二个组成部分保存，最终输出时由 buildEncode 拼成“图片名★赠品材质”。
+    const normalizedGiftCode = giftMaterialCode.toUpperCase();
+    const giftMaterial = !applicableRule && normalizedGiftCode
+      ? giftMaterials.find((row: any) => [row.code, ...(row.codeAliases || [])]
+        .some((code) => String(code || '').trim().toUpperCase() === normalizedGiftCode)) || null
+      : null;
+    if (giftMaterial) parts.giftMaterial = String((giftMaterial as any).name || '').trim();
+
     // 只有高置信自动命中或人工确认后的本地匹配图才能进入生产编码。
     // review 状态仅代表“有候选待人工选择”，绝不能把候选第一名带入图片段。
-    parts.imageFileName = order.matchConfirmed || order.matchStatus === 'matched'
-      ? fileNameOf(order.matchImage)
-      : '';
+    if (!applicableRule || !parts.imageFileName) {
+      parts.imageFileName = item.matchConfirmed || item.matchStatus === 'matched' || (!resolvedItemId && (order.matchConfirmed || order.matchStatus === 'matched'))
+        ? fileNameOf(item.matchImage || order.matchImage)
+        : '';
+    }
     const countryValues = countryKeys(country);
     const platformValues = platformKeys(platform);
     const siteValue = normalized(siteLabel);
@@ -939,15 +1067,40 @@ export class OrdersService {
     if (shippingRule) parts.shippingTemplate = shippingRule.templateName || '';
 
     const encode = this.buildEncode(parts, order.source);
+    const materialLengthCheck = this.materialLengthCheck(materialSourceCode, parts.material, Boolean(applicableRule));
     const encodeMatch = {
       auto: true,
       source: { outerId, modelCode, colorCode, receiverCountry: country, platformType: platform },
       site: site ? { id: String(site._id), name: site.name, factoryId: String(site.factoryId || ''), factoryCode: parts.factoryCode } : null,
       materialMatched: material ? { id: String(material._id), code: material.code, name: material.name } : null,
+      giftMatched: giftMaterialCode ? {
+        sourceCode: giftMaterialCode,
+        id: giftMaterial ? String((giftMaterial as any)._id) : '',
+        code: giftMaterial ? String((giftMaterial as any).code || '') : '',
+        name: parts.giftMaterial || '',
+      } : null,
+      materialLengthCheck,
+      ruleApplied: applicableRule ? {
+        id: String((applicableRule as any)._id),
+        confirmedAt: (applicableRule as any).confirmedAt,
+        identity: ruleIdentity,
+      } : null,
+      ruleConflict: ruleChanged ? {
+        id: String((confirmedRule as any)._id),
+        reason: '原始编码或规格已变化',
+        previous: { originalCode: (confirmedRule as any).originalCode || '', specification: (confirmedRule as any).specification || '' },
+        current: { originalCode: materialSourceCode, specification: currentSpecification },
+      } : null,
       specMatched: selectedSpec ? { id: String(selectedSpec._id), modelScore: Number(selectedModelScore.toFixed(3)), colorScore: Number(selectedColorScore.toFixed(3)) } : null,
       shippingRuleMatched: shippingRule ? { id: String(shippingRule._id), templateName: shippingRule.templateName } : null,
       matchedAt: new Date().toISOString(),
     };
+    if (resolvedItemId) {
+      const items = [...(order.items || [])];
+      items[itemIndex] = { ...items[itemIndex], encode, encodeParts: parts, encodeMatch, encodeStatus: encode ? 'encoded' : 'unencoded' };
+      await this.orderModel.updateOne({ _id: id }, { $set: { items } });
+      return { ok: true, orderId: id, itemId: resolvedItemId, encode, parts, encodeMatch };
+    }
     await this.orderModel.updateOne({ _id: id }, { $set: { encode, encodeParts: parts, encodeMatch, encodeStatus: encode ? 'encoded' : 'unencoded' } });
     return { ok: true, orderId: id, encode, parts, encodeMatch };
   }
@@ -983,12 +1136,13 @@ export class OrdersService {
     }
 
     const orders = await this.orderModel
-      .find(filter, { _id: 1 })
+      .find(filter, { _id: 1, items: 1 })
       .sort({ orderTime: -1, _id: -1 })
       .limit(selectedIds.length)
       .lean();
     let encoded = 0;
     let unencoded = 0;
+    let processed = 0;
     let failed = 0;
     const failures: string[] = [];
     const concurrency = 5;
@@ -996,8 +1150,15 @@ export class OrdersService {
       const batch = orders.slice(index, index + concurrency);
       const results = await Promise.all(batch.map(async (order: any) => {
         try {
-          const result = await this.autoEncode(String(order._id));
-          return { ok: true, encoded: Boolean(result.encode) };
+          const itemIds = (order.items || []).map((item: any) => String(item?.itemId || '').trim()).filter(Boolean);
+          const itemResults: any[] = [];
+          if (itemIds.length) {
+            // 同一主单内的 items 是整体写回，子单编码需串行，避免并发覆盖相邻子单的结果。
+            for (const itemId of itemIds) itemResults.push(await this.autoEncode(String(order._id), itemId));
+          } else {
+            itemResults.push(await this.autoEncode(String(order._id)));
+          }
+          return { ok: true, encoded: itemResults.filter((item) => Boolean(item.encode)).length, total: itemResults.length };
         } catch (error: any) {
           return { ok: false, id: String(order._id), message: error?.message || '自动匹配失败' };
         }
@@ -1006,14 +1167,56 @@ export class OrdersService {
         if (!result.ok) {
           failed += 1;
           if (failures.length < 20) failures.push(`${result.id}：${result.message}`);
-        } else if (result.encoded) {
-          encoded += 1;
         } else {
-          unencoded += 1;
+          processed += result.total;
+          encoded += result.encoded;
+          unencoded += result.total - result.encoded;
         }
       }
     }
-    return { ok: true, total: orders.length, encoded, unencoded, failed, failures };
+    return { ok: true, total: processed, encoded, unencoded, failed, failures };
+  }
+
+  /**
+   * 将勾选主单下的每个子单分别沉淀为商品 SKU 规则。
+   * 主单只是勾选载体，真正的确认单位始终是子单，避免一单多件互相覆盖。
+   */
+  async batchConfirmProductSkuEncodingRules(query: QueryDto) {
+    const selectedIds = [...new Set((query.ids || []).map((id) => String(id || '').trim()).filter(Boolean))];
+    if (!selectedIds.length) throw new BadRequestException('请先勾选需要确认并记住的订单');
+    if (selectedIds.length > 500) throw new BadRequestException('单次最多确认 500 条订单');
+    const orders = await this.orderModel.find({ _id: { $in: selectedIds } }, { _id: 1, orderNo: 1, items: 1 }).lean();
+    let total = 0;
+    let confirmed = 0;
+    let skipped = 0;
+    const skippedReasons: string[] = [];
+
+    // 同一主单内会整体写回 items，必须串行处理子单；不同主单则按小批并行提升速度。
+    const concurrency = 5;
+    for (let index = 0; index < orders.length; index += concurrency) {
+      const results = await Promise.all(orders.slice(index, index + concurrency).map(async (order: any) => {
+        const itemIds = (order.items || []).map((item: any) => String(item?.itemId || '').trim()).filter(Boolean);
+        const targets = itemIds.length ? itemIds : [undefined];
+        const local = { total: targets.length, confirmed: 0, skipped: 0, reasons: [] as string[] };
+        for (const itemId of targets) {
+          try {
+            await this.confirmProductSkuEncodingRule(String(order._id), itemId);
+            local.confirmed += 1;
+          } catch (error: any) {
+            local.skipped += 1;
+            if (local.reasons.length < 10) local.reasons.push(`订单 ${order.orderNo || order._id}${itemId ? ` / 子单 ${itemId}` : ''}：${error?.message || '确认失败'}`);
+          }
+        }
+        return local;
+      }));
+      for (const result of results) {
+        total += result.total;
+        confirmed += result.confirmed;
+        skipped += result.skipped;
+        skippedReasons.push(...result.reasons);
+      }
+    }
+    return { ok: true, total, confirmed, skipped, skippedReasons: skippedReasons.slice(0, 20) };
   }
 
   private async learnCompatibleModel(order: any, parts: EncodeParts) {
@@ -1059,15 +1262,140 @@ export class OrdersService {
     };
   }
 
-  async updateEncode(id: string, input: Record<string, unknown>, learnCompatibleModel = false) {
+  async updateEncode(id: string, input: Record<string, unknown>, learnCompatibleModel = false, itemId?: string) {
     const order = await this.orderModel.findById(id).lean();
     if (!order) throw new NotFoundException('订单不存在');
     const parts = this.emptyEncodeParts();
     for (const key of ENCODE_PART_KEYS) parts[key] = String(input?.[key] || '').trim();
     const encode = this.buildEncode(parts, order.source);
-    await this.orderModel.updateOne({ _id: id }, { $set: { encode, encodeParts: parts, encodeStatus: encode ? 'encoded' : 'unencoded', 'encodeMatch.manualUpdatedAt': new Date().toISOString() } });
+    const itemIndex = itemId
+      ? (order.items || []).findIndex((item: any) => String(item?.itemId || '').trim() === itemId)
+      : 0;
+    if (itemId && itemIndex < 0) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const rawItem = this.primaryRawItem(order, itemIndex);
+    const currentItem = order.items?.[itemIndex] || {};
+    // 人工修改后重新校验，不沿用旧规则的“已确认”状态；用户需明确点击“确认并记住”才会更新商品规则。
+    const materialLengthCheck = this.materialLengthCheck(this.materialSourceCode(order, rawItem, currentItem), parts.material);
+    if (itemId) {
+      const items = [...(order.items || [])];
+      const encodeMatch = {
+        ...(items[itemIndex]?.encodeMatch || {}),
+        manualUpdatedAt: new Date().toISOString(),
+        materialLengthCheck,
+        ruleApplied: null,
+      };
+      items[itemIndex] = {
+        ...items[itemIndex],
+        encode,
+        encodeParts: parts,
+        encodeStatus: encode ? 'encoded' : 'unencoded',
+        encodeMatch,
+      };
+      await this.orderModel.updateOne({ _id: id }, { $set: { items } });
+      return { ok: true, orderId: id, itemId, encode, parts, encodeMatch };
+    }
+    const encodeMatch = {
+      ...(order.encodeMatch || {}),
+      manualUpdatedAt: new Date().toISOString(),
+      materialLengthCheck,
+      ruleApplied: null,
+    };
+    await this.orderModel.updateOne({ _id: id }, { $set: { encode, encodeParts: parts, encodeStatus: encode ? 'encoded' : 'unencoded', encodeMatch } });
     const compatibilityLearning = learnCompatibleModel ? await this.learnCompatibleModel(order, parts) : undefined;
-    return { ok: true, orderId: id, encode, parts, compatibilityLearning };
+    return { ok: true, orderId: id, encode, parts, encodeMatch, compatibilityLearning };
+  }
+
+  /**
+   * 将当前子单最终确认的商品级编码段沉淀为 SKU 规则。
+   * 同一 SKU 再次确认时覆盖旧结果，使规则始终反映最后一次人工确认。
+   */
+  async confirmProductSkuEncodingRule(id: string, itemId?: string) {
+    const order = await this.orderModel.findById(id).lean();
+    if (!order) throw new NotFoundException('订单不存在');
+    const resolvedItemId = itemId || String(order.items?.[0]?.itemId || '').trim() || undefined;
+    const itemIndex = resolvedItemId
+      ? (order.items || []).findIndex((item: any) => String(item?.itemId || '').trim() === resolvedItemId)
+      : 0;
+    if (itemIndex < 0) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const rawItem = this.primaryRawItem(order, itemIndex);
+    const item = order.items?.[itemIndex] || {};
+    const identity = this.productRuleIdentity(order, itemIndex, rawItem, item);
+    if (!identity) throw new BadRequestException('当前子单缺少商品ID或SKUID，暂时无法建立可复用的商品编码规则');
+    const itemParts = item.encodeParts && Object.keys(item.encodeParts).length ? item.encodeParts : undefined;
+    const parts: EncodeParts = {
+      ...this.emptyEncodeParts(),
+      ...(itemParts || (!resolvedItemId ? order.encodeParts : {}) || {}),
+    };
+    if (!parts.material) throw new BadRequestException('请先完成材质匹配后再确认并记住');
+
+    const materialLengthCheck = this.materialLengthCheck(this.materialSourceCode(order, rawItem, item), parts.material, true);
+    const isObrase = order.source === 'obrase';
+    const title = String(rawItem?.tittle || rawItem?.title || item.title || '').trim();
+    const specification = String((isObrase ? (rawItem?.skuPropertiesName || item.sku) : (rawItem?.specification || item.sku)) || '').trim();
+    const originalCode = this.materialSourceCode(order, rawItem, item);
+    const now = new Date();
+    const rule = await this.productSkuEncodingRuleModel.findOneAndUpdate(
+      identity,
+      {
+        $set: {
+          ...identity,
+          originalCode,
+          specification,
+          title,
+          parts: this.productRuleParts(parts),
+          materialLengthCheck,
+          confirmedAt: now,
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true },
+    ).lean();
+    const encodeMatch = {
+      ...(item.encodeMatch || order.encodeMatch || {}),
+      materialLengthCheck,
+      ruleApplied: { id: String((rule as any)._id), confirmedAt: now.toISOString(), identity },
+      ruleConfirmedAt: now.toISOString(),
+    };
+    const encode = this.buildEncode(parts, order.source);
+    if (resolvedItemId) {
+      const items = [...(order.items || [])];
+      items[itemIndex] = { ...items[itemIndex], encode, encodeParts: parts, encodeMatch, encodeStatus: encode ? 'encoded' : 'unencoded' };
+      await this.orderModel.updateOne({ _id: id }, { $set: { items } });
+      return { ok: true, orderId: id, itemId: resolvedItemId, encode, parts, encodeMatch, rule: { id: String((rule as any)._id), identity } };
+    }
+    await this.orderModel.updateOne({ _id: id }, { $set: { encode, encodeParts: parts, encodeMatch, encodeStatus: encode ? 'encoded' : 'unencoded' } });
+    return { ok: true, orderId: id, encode, parts, encodeMatch, rule: { id: String((rule as any)._id), identity } };
+  }
+
+  /** 取消当前子单对应 SKU 的人工确认，让后续订单重新进入自动匹配流程。 */
+  async removeProductSkuEncodingRule(id: string, itemId?: string) {
+    const order = await this.orderModel.findById(id).lean();
+    if (!order) throw new NotFoundException('订单不存在');
+    const resolvedItemId = itemId || String(order.items?.[0]?.itemId || '').trim() || undefined;
+    const itemIndex = resolvedItemId
+      ? (order.items || []).findIndex((item: any) => String(item?.itemId || '').trim() === resolvedItemId)
+      : 0;
+    if (itemIndex < 0) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const rawItem = this.primaryRawItem(order, itemIndex);
+    const item = order.items?.[itemIndex] || {};
+    const identity = this.productRuleIdentity(order, itemIndex, rawItem, item);
+    if (!identity) throw new BadRequestException('当前子单缺少商品ID或SKUID，无法定位确认规则');
+    const removed = await this.productSkuEncodingRuleModel.findOneAndDelete(identity).lean();
+    const itemParts = item.encodeParts && Object.keys(item.encodeParts).length ? item.encodeParts : undefined;
+    const parts: EncodeParts = { ...this.emptyEncodeParts(), ...(itemParts || (!resolvedItemId ? order.encodeParts : {}) || {}) };
+    const encode = this.buildEncode(parts, order.source);
+    const encodeMatch = {
+      ...(item.encodeMatch || order.encodeMatch || {}),
+      ruleApplied: null,
+      ruleCancelledAt: new Date().toISOString(),
+    };
+    if (resolvedItemId) {
+      const items = [...(order.items || [])];
+      items[itemIndex] = { ...items[itemIndex], encode, encodeParts: parts, encodeMatch, encodeStatus: encode ? 'encoded' : 'unencoded' };
+      await this.orderModel.updateOne({ _id: id }, { $set: { items } });
+      return { ok: true, removed: Boolean(removed), orderId: id, itemId: resolvedItemId, encode, parts, encodeMatch };
+    }
+    await this.orderModel.updateOne({ _id: id }, { $set: { encode, encodeParts: parts, encodeMatch, encodeStatus: encode ? 'encoded' : 'unencoded' } });
+    return { ok: true, removed: Boolean(removed), orderId: id, encode, parts, encodeMatch };
   }
 
   async clear(source?: string) {

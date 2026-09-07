@@ -15,6 +15,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   Upload,
   message,
@@ -206,23 +207,37 @@ function ProductSpecTab() {
   const [factories, setFactories] = useState<any[]>([]);
   const [materials, setMaterials] = useState<any[]>([]);
   const [activeFactoryId, setActiveFactoryId] = useState('');
+  const [materialCodeFilter, setMaterialCodeFilter] = useState<string | undefined>();
+  const [materialNameFilter, setMaterialNameFilter] = useState('');
+  const [draftMaterialCodeFilter, setDraftMaterialCodeFilter] = useState<string | undefined>();
+  const [draftMaterialNameFilter, setDraftMaterialNameFilter] = useState('');
   const [importOpen, setImportOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<any>(null);
   const [dataVersion, setDataVersion] = useState(0);
   useEffect(() => {
-    Promise.all([api.master.factories.list(), api.master.materials.list()]).then(([f, m]) => {
+    Promise.all([api.master.factories.list(), api.master.materials.list({ type: 'material' })]).then(([f, m]) => {
       setFactories(f); setMaterials(m);
       setActiveFactoryId((current) => current || f[0]?._id || '');
     });
   }, []);
   const activeFactory = factories.find((factory) => factory._id === activeFactoryId);
   const scopedApi = useMemo(() => ({
-    list: () => api.master.factoryProductSpecs.list(activeFactoryId),
+    list: async () => {
+      const specs = await api.master.factoryProductSpecs.list(activeFactoryId);
+      const keyword = materialNameFilter.trim().toLocaleLowerCase();
+      return specs.filter((spec: any) => {
+        const material = spec.materialId || {};
+        const matchesCode = !materialCodeFilter
+          || String(material.code || '').toLocaleLowerCase() === materialCodeFilter.trim().toLocaleLowerCase();
+        const matchesName = !keyword || String(material.name || '').toLocaleLowerCase().includes(keyword);
+        return matchesCode && matchesName;
+      });
+    },
     create: (body: any) => api.master.factoryProductSpecs.create({ ...body, factoryId: activeFactoryId }),
     update: (id: string, body: any) => api.master.factoryProductSpecs.update(id, { ...body, factoryId: activeFactoryId }),
     remove: (id: string) => api.master.factoryProductSpecs.remove(id),
-  }), [activeFactoryId]);
+  }), [activeFactoryId, materialCodeFilter, materialNameFilter]);
   const columns: ColumnsType<any> = [
     { title: '材质编码', dataIndex: 'materialId', width: 130, render: (v) => v?.code || '-' },
     { title: '材质名称', dataIndex: 'materialId', width: 200, render: (v) => v?.name || '-' },
@@ -281,8 +296,35 @@ function ProductSpecTab() {
       items={factories.map((factory) => ({ key: factory._id, label: `${factory.code} · ${factory.name}` }))}
       style={{ marginBottom: 8 }}
     />
+    <Space wrap style={{ marginRight: 16, marginBottom: 16 }}>
+      <Select
+        allowClear
+        showSearch
+        optionFilterProp="label"
+        value={draftMaterialCodeFilter}
+        placeholder="筛选材质编码"
+        style={{ width: 220 }}
+        options={materials.map((material) => ({
+          value: material.code,
+          label: `${material.code} · ${material.name}`,
+        }))}
+        onChange={setDraftMaterialCodeFilter}
+      />
+      <Input
+        allowClear
+        value={draftMaterialNameFilter}
+        placeholder="模糊搜索材质名称"
+        style={{ width: 240 }}
+        onChange={(event) => setDraftMaterialNameFilter(event.target.value)}
+        onPressEnter={() => { setMaterialCodeFilter(draftMaterialCodeFilter); setMaterialNameFilter(draftMaterialNameFilter); }}
+      />
+      <Button type="primary" onClick={() => { setMaterialCodeFilter(draftMaterialCodeFilter); setMaterialNameFilter(draftMaterialNameFilter); }}>搜索</Button>
+      {(draftMaterialCodeFilter || draftMaterialNameFilter || materialCodeFilter || materialNameFilter) && (
+        <Button onClick={() => { setDraftMaterialCodeFilter(undefined); setDraftMaterialNameFilter(''); setMaterialCodeFilter(undefined); setMaterialNameFilter(''); }}>重置筛选</Button>
+      )}
+    </Space>
     {activeFactoryId && <CrudShell
-      key={`${activeFactoryId}-${dataVersion}`}
+      key={`${activeFactoryId}-${dataVersion}-${materialCodeFilter || ''}-${materialNameFilter}`}
       api={scopedApi}
       columns={columns}
       addText="新增产品规格"
@@ -374,6 +416,29 @@ function MaterialTab() {
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<any>(null);
   const [dataVersion, setDataVersion] = useState(0);
+  const [materialType, setMaterialType] = useState<'material' | 'gift'>('material');
+  const [importType, setImportType] = useState<'material' | 'gift'>('material');
+  const [materialCodeFilter, setMaterialCodeFilter] = useState<string | undefined>();
+  const [materialNameFilter, setMaterialNameFilter] = useState('');
+  const [draftMaterialCodeFilter, setDraftMaterialCodeFilter] = useState<string | undefined>();
+  const [draftMaterialNameFilter, setDraftMaterialNameFilter] = useState('');
+  const materialApi = useMemo(() => ({
+    ...api.master.materials,
+    list: async () => {
+      const materials = await api.master.materials.list({ type: materialType });
+      const keyword = materialNameFilter.trim().toLocaleLowerCase();
+      return materials.filter((material: any) => {
+        const matchesType = (material.type || 'material') === materialType;
+        const matchesCode = !materialCodeFilter
+          || String(material.code || '').toLocaleLowerCase() === materialCodeFilter.trim().toLocaleLowerCase();
+        const matchesName = !keyword || String(material.name || '').toLocaleLowerCase().includes(keyword);
+        return matchesType && matchesCode && matchesName;
+      });
+    },
+    create: (body: any) => api.master.materials.create({ ...body, type: materialType }),
+    update: (id: string, body: any) => api.master.materials.update(id, { ...body, type: materialType }),
+  }), [materialCodeFilter, materialNameFilter, materialType]);
+  const materialLabel = materialType === 'gift' ? '赠品' : '材质';
   const columns: ColumnsType<any> = [
     { title: '材质名称', dataIndex: 'name', width: 240 },
     { title: '材质编码', dataIndex: 'code', width: 170, render: (v) => <Typography.Text code>{v}</Typography.Text> },
@@ -394,11 +459,11 @@ function MaterialTab() {
         reader.onerror = () => reject(reader.error);
         reader.readAsDataURL(file);
       });
-      const result = await api.master.importMaterials(file.name, base64);
+      const result = await api.master.importMaterials(file.name, base64, importType);
       setImportOpen(false);
       setImportResult(result);
       setDataVersion((value) => value + 1);
-      message.success('材质编码导入完成');
+      message.success(`${importType === 'gift' ? '赠品' : '材质'}编码导入完成`);
     } catch (error) {
       message.error(errorText(error));
     } finally {
@@ -416,16 +481,48 @@ function MaterialTab() {
   };
 
   return <>
-    <Alert type="info" showIcon style={{ marginBottom: 12 }} message="材质编码默认按中文名称拼音首字母大写生成，也可以手工调整；已被产品规格引用的材质不能删除，可以改为停用。" />
+    <Tabs
+      activeKey={materialType}
+      onChange={(key) => {
+        const next = key as 'material' | 'gift';
+        setMaterialType(next);
+        setDraftMaterialCodeFilter(undefined); setDraftMaterialNameFilter('');
+        setMaterialCodeFilter(undefined); setMaterialNameFilter('');
+      }}
+      items={[{ key: 'material', label: '材质编码' }, { key: 'gift', label: '赠品' }]}
+      style={{ marginBottom: 12 }}
+    />
+    <Alert type="info" showIcon style={{ marginBottom: 12 }} message={materialType === 'gift' ? '赠品与材质数据分开维护；导入时可在弹窗中选择导入目标。' : '材质编码默认按中文名称拼音首字母大写生成，也可以手工调整；已被产品规格引用的材质不能删除，可以改为停用。'} />
+    <Space wrap style={{ marginRight: 16, marginBottom: 16 }}>
+      <Input
+        allowClear
+        value={draftMaterialCodeFilter}
+        placeholder="筛选材质编码"
+        style={{ width: 220 }}
+        onChange={(event) => setDraftMaterialCodeFilter(event.target.value || undefined)}
+      />
+      <Input
+        allowClear
+        value={draftMaterialNameFilter}
+        placeholder="模糊搜索材质名称"
+        style={{ width: 240 }}
+        onChange={(event) => setDraftMaterialNameFilter(event.target.value)}
+        onPressEnter={() => { setMaterialCodeFilter(draftMaterialCodeFilter); setMaterialNameFilter(draftMaterialNameFilter); }}
+      />
+      <Button type="primary" onClick={() => { setMaterialCodeFilter(draftMaterialCodeFilter); setMaterialNameFilter(draftMaterialNameFilter); }}>搜索</Button>
+      {(draftMaterialCodeFilter || draftMaterialNameFilter || materialCodeFilter || materialNameFilter) && (
+        <Button onClick={() => { setDraftMaterialCodeFilter(undefined); setDraftMaterialNameFilter(''); setMaterialCodeFilter(undefined); setMaterialNameFilter(''); }}>重置筛选</Button>
+      )}
+    </Space>
     <CrudShell
-      key={dataVersion}
-      api={api.master.materials}
+      key={`${materialType}-${dataVersion}-${materialCodeFilter || ''}-${materialNameFilter}`}
+      api={materialApi}
       columns={columns}
-      addText="新增"
-      extraActions={<Button icon={<FileExcelOutlined />} onClick={() => setImportOpen(true)}>Excel 导入</Button>}
-      emptyForm={() => ({ code: '', name: '', enabled: true, remark: '' })}
+      addText={`新增${materialLabel}`}
+      extraActions={<Button icon={<FileExcelOutlined />} onClick={() => { setImportType(materialType); setImportOpen(true); }}>Excel 导入</Button>}
+      emptyForm={() => ({ code: '', name: '', type: materialType, enabled: true, remark: '' })}
       renderForm={(form) => <>
-        <Form.Item name="name" label="材质名称" rules={[{ required: true, message: '请输入材质名称' }]}>
+        <Form.Item name="name" label={`${materialLabel}名称`} rules={[{ required: true, message: `请输入${materialLabel}名称` }]}>
           <Input
             placeholder="如 精孔肤感磁吸壳"
             onBlur={async (e) => {
@@ -437,7 +534,7 @@ function MaterialTab() {
             }}
           />
         </Form.Item>
-        <Form.Item name="code" label="材质编码" extra="名称输入完成后自动生成；如有重码可手工修改。支持字母、数字和小数点" rules={[{ pattern: /^(?:[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$/, message: '仅支持字母、数字和小数点；小数点不能连续或置于首尾' }]}>
+        <Form.Item name="code" label={`${materialLabel}编码`} extra="名称输入完成后自动生成；如有重码可手工修改。支持字母、数字和小数点" rules={[{ pattern: /^(?:[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$/, message: '仅支持字母、数字和小数点；小数点不能连续或置于首尾' }]}>
           <Input placeholder="留空自动生成" style={{ textTransform: 'uppercase' }} />
         </Form.Item>
         <Form.Item name="enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
@@ -445,7 +542,7 @@ function MaterialTab() {
       </>}
     />
     <Modal
-      title="导入材质编码"
+      title="导入物料编码"
       open={importOpen}
       onCancel={() => !importing && setImportOpen(false)}
       footer={null}
@@ -453,6 +550,14 @@ function MaterialTab() {
       maskClosable={!importing}
       closable={!importing}
     >
+      <Form.Item label="导入目标" required style={{ marginBottom: 16 }}>
+        <Select
+          value={importType}
+          onChange={setImportType}
+          disabled={importing}
+          options={[{ value: 'material', label: '材质编码' }, { value: 'gift', label: '赠品' }]}
+        />
+      </Form.Item>
       <Typography.Title level={5}>导入注意事项</Typography.Title>
       <ul style={{ paddingLeft: 22, lineHeight: 1.9, color: 'rgba(0,0,0,0.65)' }}>
         <li>支持 .xlsx 和 .xls，文件大小不能超过 30MB。</li>
@@ -502,6 +607,98 @@ function MaterialTab() {
         />}
       </Space>}
     </Modal>
+  </>;
+}
+
+/**
+ * 已确认规则只在订单页产生，避免脱离原始商品/图片上下文手工新增错误映射。
+ * 此处承担检索、审计和停用（删除）职责；需要修正时在任一同 SKU 订单上重新确认即可覆盖。
+ */
+function ProductSkuEncodingRulesTab() {
+  const [rules, setRules] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [keyword, setKeyword] = useState('');
+
+  const load = () => {
+    setLoading(true);
+    api.master.productSkuEncodingRules.list()
+      .then(setRules)
+      .catch((error) => message.error(errorText(error)))
+      .finally(() => setLoading(false));
+  };
+  useEffect(load, []);
+
+  const filteredRules = useMemo(() => {
+    const query = keyword.trim().toLocaleLowerCase();
+    if (!query) return rules;
+    return rules.filter((rule) => [
+      rule.source, rule.salesSite, rule.productId, rule.skuId, rule.originalCode,
+      rule.title, rule.parts?.material, rule.parts?.model, rule.parts?.color, rule.parts?.imageFileName, rule.parts?.giftMaterial,
+    ].some((value) => String(value || '').toLocaleLowerCase().includes(query)));
+  }, [keyword, rules]);
+
+  const remove = async (id: string) => {
+    try {
+      await api.master.productSkuEncodingRules.remove(id);
+      setRules((current) => current.filter((item) => item._id !== id));
+      message.success('确认规则已删除；后续订单将重新走自动匹配');
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
+
+  const columns: ColumnsType<any> = [
+    { title: '平台', dataIndex: 'source', width: 100, render: (value) => value === 'obrase' ? '多鸿' : value === 'hosonshop' ? '汉森' : value || '—' },
+    { title: '店铺', dataIndex: 'salesSite', width: 180, ellipsis: true, render: (value) => value || '—' },
+    { title: '商品ID', dataIndex: 'productId', width: 180, ellipsis: true },
+    { title: 'SKUID', dataIndex: 'skuId', width: 180, ellipsis: true },
+    { title: '原始材质编码', dataIndex: 'originalCode', width: 150, ellipsis: true, render: (value) => <Typography.Text code>{value || '—'}</Typography.Text> },
+    { title: '材质', dataIndex: ['parts', 'material'], width: 150, render: (value) => value || '—' },
+    { title: '机型', dataIndex: ['parts', 'model'], width: 150, ellipsis: true, render: (value) => value || '—' },
+    { title: '颜色', dataIndex: ['parts', 'color'], width: 120, ellipsis: true, render: (value) => value || '—' },
+    { title: '图片文件名', dataIndex: ['parts', 'imageFileName'], width: 220, ellipsis: true, render: (value) => value ? <Typography.Text code>{value}</Typography.Text> : '—' },
+    { title: '赠品材质', dataIndex: ['parts', 'giftMaterial'], width: 150, ellipsis: true, render: (value) => value || '—' },
+    {
+      title: '长度校验', dataIndex: 'materialLengthCheck', width: 160,
+      render: (check: any) => check?.matched === false
+        ? <Tooltip title={`原始编码 ${check.sourceCode || '—'}：${check.codeLetterCount || 0} 位字母；材质 ${check.materialName || '—'}：${check.materialChineseCount || 0} 个汉字`}><Tag color="gold">已人工确认不一致</Tag></Tooltip>
+        : <Tag color="green">一致</Tag>,
+    },
+    { title: '最后确认时间', dataIndex: 'confirmedAt', width: 180, render: (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—' },
+    {
+      title: '操作', key: 'op', width: 100, fixed: 'right',
+      render: (_: any, row: any) => <Popconfirm title="删除后，后续同商品订单将重新走自动匹配。确定删除？" onConfirm={() => remove(row._id)}>
+        <Button type="link" danger size="small">删除</Button>
+      </Popconfirm>,
+    },
+  ];
+
+  return <>
+    <Alert
+      type="info"
+      showIcon
+      style={{ marginBottom: 12 }}
+      message="规则由订单页的“确认并记住”自动生成。需要修正时，请在相同商品 SKU 的订单上调整四/五段后再次确认；再次确认会覆盖本规则。"
+    />
+    <Space wrap style={{ marginBottom: 12 }}>
+      <Input
+        allowClear
+        value={keyword}
+        onChange={(event) => setKeyword(event.target.value)}
+        placeholder="搜索商品ID、SKUID、材质、图片名或原始编码"
+        style={{ width: 320 }}
+      />
+      <Button onClick={load}>刷新</Button>
+    </Space>
+    <Table
+      rowKey="_id"
+      size="small"
+      loading={loading}
+      dataSource={filteredRules}
+      columns={columns}
+      scroll={{ x: 'max-content' }}
+      pagination={{ showSizeChanger: true, pageSize: 15, pageSizeOptions: [15, 30, 50, 100], showTotal: (total) => `共 ${total} 条` }}
+    />
   </>;
 }
 
@@ -749,7 +946,8 @@ export default function MasterData() {
   const items = useMemo(() => [
     { key: 'siteFactory', label: '站点工厂', children: <SiteFactoryTab onImport={() => setImportOpen(true)} /> },
     { key: 'productSpecs', label: '工厂产品规格', children: <ProductSpecTab /> },
-    { key: 'materials', label: '材质编码', children: <MaterialTab /> },
+    { key: 'materials', label: '物料编码', children: <MaterialTab /> },
+    { key: 'productSkuRules', label: '商品编码规则', children: <ProductSkuEncodingRulesTab /> },
     { key: 'shipping', label: '国家面单模板', children: <ShippingTemplateTab /> },
   ], [dataVersion]);
 

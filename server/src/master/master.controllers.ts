@@ -195,8 +195,11 @@ export class MaterialsController {
   ) {}
 
   @Get()
-  async list() {
-    const rows = await this.model.find().sort({ name: 1 }).lean();
+  async list(@Query('type') type?: string) {
+    const normalizedType = type === 'gift' ? 'gift' : type === 'material' ? 'material' : '';
+    // 升级前未记录 type 的数据均视为材质，无需额外迁移即可显示。
+    const filter = normalizedType === 'material' ? { $or: [{ type: 'material' }, { type: { $exists: false } }] } : normalizedType ? { type: normalizedType } : {};
+    const rows = await this.model.find(filter).sort({ name: 1 }).lean();
     const counts = await this.specModel.aggregate([
       { $group: { _id: '$materialId', count: { $sum: 1 } } },
     ]);
@@ -213,6 +216,7 @@ export class MaterialsController {
   async importExcel(@Body() body: any) {
     const fileName = String(body.fileName || '').trim();
     const base64 = String(body.base64 || '');
+    const type = body.type === 'gift' ? 'gift' : 'material';
     if (!/\.xlsx?$/i.test(fileName)) throw new BadRequestException('只支持 .xlsx 或 .xls 文件');
     if (!base64) throw new BadRequestException('导入文件不能为空');
     if (Buffer.byteLength(base64, 'base64') > 30 * 1024 * 1024) {
@@ -266,7 +270,7 @@ export class MaterialsController {
       }
       const existing = byName || byCode;
       if (!existing) {
-        await this.model.create({ name, code, enabled, remark, aliases: [], codeAliases: [] });
+        await this.model.create({ name, code, type, enabled, remark, aliases: [], codeAliases: [] });
         created += 1;
         continue;
       }
@@ -275,7 +279,12 @@ export class MaterialsController {
       const codeAliases = normalizeList(existing.codeAliases).map((x) => x.toUpperCase());
       if (existing.name !== name && !aliases.includes(existing.name)) aliases.push(existing.name);
       if (existing.code !== code && !codeAliases.includes(existing.code)) codeAliases.push(existing.code);
-      existing.set({ name, code, enabled, remark, aliases, codeAliases });
+      if ((existing.type || 'material') !== type) {
+        skipped += 1;
+        conflicts.push(`第 ${excelRow} 行：名称或编码已存在于${existing.type === 'gift' ? '赠品' : '材质'}分类，不能跨分类覆盖`);
+        continue;
+      }
+      existing.set({ name, code, type, enabled, remark, aliases, codeAliases });
       await existing.save();
       updated += 1;
     }
@@ -294,8 +303,10 @@ export class MaterialsController {
     if (await this.model.exists({ $or: [{ code }, { name }] })) {
       throw new ConflictException('材质编码或名称已存在，请使用已有材质或修改编码');
     }
+    const type = body.type === 'gift' ? 'gift' : 'material';
     return this.model.create({
       ...body,
+      type,
       name,
       code,
       aliases: normalizeList(body.aliases),
@@ -320,8 +331,9 @@ export class MaterialsController {
     const codeAliases = normalizeList(body.codeAliases ?? current.codeAliases).map((x) => x.toUpperCase());
     if (current.name !== name && !aliases.includes(current.name)) aliases.push(current.name);
     if (current.code !== code && !codeAliases.includes(current.code)) codeAliases.push(current.code);
+    const type = body.type === 'gift' ? 'gift' : current.type || 'material';
     return this.model
-      .findByIdAndUpdate(id, { ...body, name, code, aliases, codeAliases }, { new: true })
+      .findByIdAndUpdate(id, { ...body, type, name, code, aliases, codeAliases }, { new: true })
       .lean();
   }
 

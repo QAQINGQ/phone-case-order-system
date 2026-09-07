@@ -79,10 +79,16 @@ export class OrdersController {
     return this.orders.batchAutoEncode(query);
   }
 
+  /** 按勾选订单批量确认商品 SKU 编码规则；一单多件会逐个子单保存。 */
+  @Post('encode/confirm-rule/batch')
+  batchConfirmProductSkuEncodingRules(@Body() query: QueryDto) {
+    return this.orders.batchConfirmProductSkuEncodingRules(query);
+  }
+
   /** 按订单原始字段、主数据和本地匹配图自动生成订单编码 */
   @Post(':id/encode/auto')
-  autoEncode(@Param('id') id: string) {
-    return this.orders.autoEncode(id);
+  autoEncode(@Param('id') id: string, @Body('itemId') itemId?: string) {
+    return this.orders.autoEncode(id, String(itemId || '').trim() || undefined);
   }
 
   /** 人工修正订单编码或独立面单模板 */
@@ -92,7 +98,20 @@ export class OrdersController {
       id,
       (body.parts || {}) as Record<string, unknown>,
       Boolean(body.learnCompatibleModel),
+      String(body.itemId || '').trim() || undefined,
     );
+  }
+
+  /** 人工确认当前商品 SKU 的编码结果，并沉淀为后续订单可复用的规则 */
+  @Post(':id/encode/confirm-rule')
+  confirmProductSkuEncodingRule(@Param('id') id: string, @Body('itemId') itemId?: string) {
+    return this.orders.confirmProductSkuEncodingRule(id, String(itemId || '').trim() || undefined);
+  }
+
+  /** 取消当前商品 SKU 的确认规则 */
+  @Delete(':id/encode/confirm-rule')
+  removeProductSkuEncodingRule(@Param('id') id: string, @Body('itemId') itemId?: string) {
+    return this.orders.removeProductSkuEncodingRule(id, String(itemId || '').trim() || undefined);
   }
 
   @Delete(':id')

@@ -72,6 +72,10 @@ export type FactoryDocument = HydratedDocument<Factory>;
 /* ============ 公共材质主数据 ============ */
 @Schema({ collection: 'materials', timestamps: true })
 export class Material {
+  /** material 用于产品规格及订单编码；gift 为独立赠品主数据。 */
+  @Prop({ default: 'material', index: true })
+  type: 'material' | 'gift';
+
   /** 中文名称拼音首字母，创建时可由服务端自动生成 */
   @Prop({ required: true, unique: true, uppercase: true, trim: true })
   code: string;

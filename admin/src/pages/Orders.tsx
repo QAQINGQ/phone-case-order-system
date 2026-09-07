@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Button,
   Card,
@@ -165,6 +165,11 @@ const countryLabel = (value: unknown) => {
 
 const rawItemOf = (row: OrderRow) => row.raw?.goodsList?.[0] || row.raw?.orders?.[0] || row.raw?.items?.[0] || row.items?.[0] || {};
 const rawText = (value: unknown) => value == null ? '' : String(value).trim();
+/** 仅在“原始材质编码字母数”和“已匹配中文材质字数”不一致且尚未人工确认时提示。 */
+const hasPendingMaterialLengthReview = (row: OrderRow) => {
+  const check = row.encodeMatch?.materialLengthCheck;
+  return check?.matched === false && !check?.confirmed;
+};
 /** 规格通常用逗号或斜杠分隔颜色、机型等属性，保留分隔符并在其后换行展示。 */
 const formatSpecification = (value: string) => {
   if (!value) return '—';
@@ -355,10 +360,11 @@ export default function Orders() {
   const [detail, setDetail] = useState<OrderRow | null>(null);
   const [encodeParts, setEncodeParts] = useState<Record<string, string>>({});
   const [quickEncodeRow, setQuickEncodeRow] = useState<OrderRow | null>(null);
+  const [quickEncodeForRule, setQuickEncodeForRule] = useState(false);
   const [quickEncodeParts, setQuickEncodeParts] = useState<Record<string, string>>({});
-  const [quickEncodeOptions, setQuickEncodeOptions] = useState<{ materials: any[]; specs: any[]; templates: any[] }>({ materials: [], specs: [], templates: [] });
+  const [quickEncodeOptions, setQuickEncodeOptions] = useState<{ materials: any[]; gifts: any[]; specs: any[]; templates: any[] }>({ materials: [], gifts: [], specs: [], templates: [] });
   const [quickOptionsLoading, setQuickOptionsLoading] = useState(false);
-  const [inlineEncodeEdit, setInlineEncodeEdit] = useState<{ orderId: string; key: string } | null>(null);
+  const [inlineEncodeEdit, setInlineEncodeEdit] = useState<{ orderId: string; itemId?: string; key: string } | null>(null);
   const [imagePicker, setImagePicker] = useState<{ open: boolean; loading: boolean; row: OrderRow | null; candidates: any[] }>({ open: false, loading: false, row: null, candidates: [] });
   const [imageIndexPath, setImageIndexPath] = useState('');
   const [imageIndexing, setImageIndexing] = useState(false);
@@ -372,6 +378,7 @@ export default function Orders() {
   const [batchConfirmingId, setBatchConfirmingId] = useState('');
   const [encoding, setEncoding] = useState(false);
   const [batchEncoding, setBatchEncoding] = useState(false);
+  const [batchRuleConfirming, setBatchRuleConfirming] = useState(false);
   const [exportMode, setExportMode] = useState<'order' | 'item'>('order');
 
   // 让表格铺满可视高度：测量表格宿主容器的实际渲染高度（用普通 div flex 布局，避免 AntD Card 内部高度链断裂）
@@ -567,11 +574,17 @@ export default function Orders() {
   };
 
   const applyEncodeResult = (orderId: string, result: any) => {
-    const patch = { encode: result.encode, encodeParts: result.parts, encodeStatus: result.encode ? 'encoded' : 'unencoded' };
-    setRows((prev) => prev.map((row) => row._id === orderId
-      ? { ...row, ...patch, ...(result.encodeMatch ? { encodeMatch: result.encodeMatch } : {}) }
-      : row));
-    setDetail((current) => current && current._id === orderId ? { ...current, ...patch, ...(result.encodeMatch ? { encodeMatch: result.encodeMatch } : {}) } : current);
+    const patch = {
+      encode: result.encode,
+      encodeParts: result.parts,
+      encodeStatus: result.encode ? 'encoded' : 'unencoded',
+      ...(result.encodeMatch ? { encodeMatch: result.encodeMatch } : {}),
+    };
+    const apply = (row: OrderRow) => result.itemId
+      ? { ...row, items: row.items.map((item: any) => String(item?.itemId || '') === result.itemId ? { ...item, ...patch } : item) }
+      : { ...row, ...patch };
+    setRows((prev) => prev.map((row) => row._id === orderId ? apply(row) : row));
+    setDetail((current) => current && current._id === orderId ? apply(current) : current);
     if (detail?._id === orderId) setEncodeParts(result.parts || {});
   };
 
@@ -600,11 +613,17 @@ export default function Orders() {
       // 低置信候选则在批量完成后依次弹窗让用户确认。
       const pendingReviews: OrderRow[] = [];
       const imageConfig = await api.imageMatch.config().catch(() => null);
+      let imageMatched = 0;
+      let imageReview = 0;
+      let imageFailed = 0;
       if (imageConfig?.indexed) {
-        const matchableRows = selectedRows.filter((row) => row.items?.[0]?.image && !row.matchConfirmed);
+        const matchableRows = selectedRows.filter((row) => row.items?.some((item: any) => item?.image && !item?.matchConfirmed));
         if (matchableRows.length) {
           // 勾选订单一次发送到后端，避免浏览器逐条发出 match-order 请求。
           const batchResult = await api.imageMatch.matchOrders(matchableRows.map((row) => row._id));
+          imageMatched = Number(batchResult?.matched || 0);
+          imageReview = Number(batchResult?.review || 0);
+          imageFailed = Number(batchResult?.failed || 0);
           const rowById = new Map(matchableRows.map((row) => [row._id, row]));
           for (const imageResult of batchResult?.results || []) {
             const row = rowById.get(imageResult?.orderId);
@@ -612,23 +631,26 @@ export default function Orders() {
             const candidates = imageResult?.candidates || [];
             // “待确认”只是一组候选，不能把第一张候选当作已经匹配成功。
             const confirmedImage = imageResult?.matched ? imageResult?.candidate?.relPath || null : null;
-            patchImageMatch(row._id, {
-              matchStatus: imageResult?.status || 'pending',
-              matchImage: confirmedImage,
-              matchSimilarity: imageResult?.score ?? null,
-              matchConfirmed: !!imageResult?.matched,
-              matchCandidates: candidates,
-            });
             if (imageResult?.review && candidates.length) {
-              pendingReviews.push({ ...row, matchCandidates: candidates, matchImage: null, matchConfirmed: false });
+              const subItem = row.items?.find((item: any) => String(item?.itemId || '') === String(imageResult.itemId || ''));
+              pendingReviews.push({
+                ...row,
+                subItemId: imageResult.itemId,
+                encodeParts: subItem?.encodeParts || {},
+                matchCandidates: candidates,
+                matchImage: null,
+                matchConfirmed: false,
+              });
             }
           }
         }
+      } else {
+        message.warning('图片图库尚未完成索引，本次仅生成编码；请先到“图片匹配”完成图库索引后再执行批量自动匹配。');
       }
       const result = await api.batchAutoEncode({
         ids: selectedRows.map((row) => row._id),
       });
-      message.success(`批量匹配完成：共 ${result.total} 条，已生成 ${result.encoded} 条，未完整匹配 ${result.unencoded} 条${result.failed ? `，失败 ${result.failed} 条` : ''}`);
+      message.success(`批量处理完成：编码共 ${result.total} 条，已生成 ${result.encoded} 条，未完整匹配 ${result.unencoded} 条；图片自动确认 ${imageMatched} 条，待人工确认 ${imageReview} 条${imageFailed ? `，图片失败 ${imageFailed} 条` : ''}`);
       setSelectedOrderIds([]);
       load();
       if (pendingReviews.length) {
@@ -642,18 +664,40 @@ export default function Orders() {
     }
   };
 
+  /** 勾选主单后，逐个确认其下每个子单的最终编码规则。 */
+  const batchConfirmAndRememberProductRules = async () => {
+    const selectedRows = rows.filter((row) => selectedOrderIds.includes(row._id));
+    if (!selectedRows.length) {
+      message.warning('请先勾选需要确认并记住的订单');
+      return;
+    }
+    try {
+      setBatchRuleConfirming(true);
+      const result = await api.batchConfirmProductSkuEncodingRules(selectedRows.map((row) => row._id));
+      message.success(`确认完成：共处理 ${result.total} 个子单，已记住 ${result.confirmed} 个${result.skipped ? `，跳过 ${result.skipped} 个` : ''}`);
+      if (result.skippedReasons?.length) message.warning(`部分子单未保存：${result.skippedReasons[0]}`);
+      setSelectedOrderIds([]);
+      load();
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '批量确认商品编码规则失败');
+    } finally {
+      setBatchRuleConfirming(false);
+    }
+  };
+
   const openDetail = async (row: OrderRow) => {
     setDetail(row);
-    setEncodeParts({ factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}) });
+    setEncodeParts({ factoryCode: '', material: '', model: '', color: '', imageFileName: '', giftMaterial: '', shippingTemplate: '', ...(row.encodeParts || {}) });
     setQuickOptionsLoading(true);
     try {
       const factoryId = row.encodeMatch?.site?.factoryId;
-      const [materials, templates, specs] = await Promise.all([
-        api.master.materials.list(),
+      const [materials, gifts, templates, specs] = await Promise.all([
+        api.master.materials.list({ type: 'material' }),
+        api.master.materials.list({ type: 'gift' }),
         api.master.shippingTemplateRules.list(),
         factoryId ? api.master.factoryProductSpecs.list(factoryId) : Promise.resolve([]),
       ]);
-      setQuickEncodeOptions({ materials, templates, specs });
+      setQuickEncodeOptions({ materials, gifts, templates, specs });
     } catch (error: any) {
       message.error(error?.response?.data?.message || '编码下拉选项加载失败，可直接手工输入');
     } finally {
@@ -675,19 +719,21 @@ export default function Orders() {
     }
   };
 
-  const openQuickEncode = async (row: OrderRow) => {
+  const openQuickEncode = async (row: OrderRow, forRule = false) => {
     setQuickEncodeRow(row);
-    setQuickEncodeParts({ factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}) });
-    setQuickEncodeOptions({ materials: [], specs: [], templates: [] });
+    setQuickEncodeForRule(forRule);
+    setQuickEncodeParts({ factoryCode: '', material: '', model: '', color: '', imageFileName: '', giftMaterial: '', shippingTemplate: '', ...(row.encodeParts || {}) });
+    setQuickEncodeOptions({ materials: [], gifts: [], specs: [], templates: [] });
     setQuickOptionsLoading(true);
     try {
       const factoryId = row.encodeMatch?.site?.factoryId;
-      const [materials, templates, specs] = await Promise.all([
-        api.master.materials.list(),
+      const [materials, gifts, templates, specs] = await Promise.all([
+        api.master.materials.list({ type: 'material' }),
+        api.master.materials.list({ type: 'gift' }),
         api.master.shippingTemplateRules.list(),
         factoryId ? api.master.factoryProductSpecs.list(factoryId) : Promise.resolve([]),
       ]);
-      setQuickEncodeOptions({ materials, templates, specs });
+      setQuickEncodeOptions({ materials, gifts, templates, specs });
     } catch (error: any) {
       message.error(error?.response?.data?.message || '可选项加载失败，仍可直接填写后保存');
     } finally {
@@ -699,10 +745,15 @@ export default function Orders() {
     if (!quickEncodeRow) return;
     try {
       setEncoding(true);
-      const result = await api.updateEncode(quickEncodeRow._id, quickEncodeParts);
+      const result = await api.updateEncode(quickEncodeRow._id, quickEncodeParts, false, quickEncodeRow.subItemId);
       applyEncodeResult(quickEncodeRow._id, result);
+      if (quickEncodeForRule) {
+        const ruleResult = await api.confirmProductSkuEncodingRule(quickEncodeRow._id, quickEncodeRow.subItemId);
+        applyEncodeResult(quickEncodeRow._id, ruleResult);
+      }
       setQuickEncodeRow(null);
-      message.success('编码已保存');
+      setQuickEncodeForRule(false);
+      message.success(quickEncodeForRule ? '规则已更新并重新确认' : '编码已保存');
     } catch (error: any) {
       message.error(error?.response?.data?.message || '编码保存失败');
     } finally {
@@ -710,17 +761,32 @@ export default function Orders() {
     }
   };
 
+  /** 删除全局 SKU 确认规则，并立即清除当前子单的“已应用”状态。 */
+  const cancelProductSkuRule = async (row: OrderRow) => {
+    try {
+      setEncoding(true);
+      const result = await api.removeProductSkuEncodingRule(row._id, row.subItemId);
+      applyEncodeResult(row._id, result);
+      message.success(result.removed ? '已取消确认；后续订单将重新自动匹配' : '确认规则已不存在，当前状态已刷新');
+    } catch (error: any) {
+      message.error(error?.response?.data?.message || '取消确认失败');
+    } finally {
+      setEncoding(false);
+    }
+  };
+
   const openInlineEncodeEdit = async (row: OrderRow, key: string) => {
-    setInlineEncodeEdit({ orderId: row._id, key });
+    setInlineEncodeEdit({ orderId: row._id, itemId: row.subItemId, key });
     setQuickOptionsLoading(true);
     try {
       const factoryId = row.encodeMatch?.site?.factoryId;
-      const [materials, templates, specs] = await Promise.all([
-        api.master.materials.list(),
+      const [materials, gifts, templates, specs] = await Promise.all([
+        api.master.materials.list({ type: 'material' }),
+        api.master.materials.list({ type: 'gift' }),
         api.master.shippingTemplateRules.list(),
         factoryId ? api.master.factoryProductSpecs.list(factoryId) : Promise.resolve([]),
       ]);
-      setQuickEncodeOptions({ materials, templates, specs });
+      setQuickEncodeOptions({ materials, gifts, templates, specs });
     } catch (error: any) {
       message.error(error?.response?.data?.message || '可选项加载失败');
     } finally {
@@ -729,10 +795,10 @@ export default function Orders() {
   };
 
   const saveInlineEncodePart = async (row: OrderRow, key: string, value: string) => {
-    const parts = { factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}), [key]: value };
+    const parts = { factoryCode: '', material: '', model: '', color: '', imageFileName: '', giftMaterial: '', shippingTemplate: '', ...(row.encodeParts || {}), [key]: value };
     try {
       setEncoding(true);
-      const result = await api.updateEncode(row._id, parts);
+      const result = await api.updateEncode(row._id, parts, false, row.subItemId);
       applyEncodeResult(row._id, result);
       message.success('该段编码已保存');
     } catch (error: any) {
@@ -744,14 +810,14 @@ export default function Orders() {
   };
 
   const learnCompatibleModelForRow = async (row: OrderRow) => {
-    const parts = { factoryCode: '', material: '', model: '', color: '', imageFileName: '', shippingTemplate: '', ...(row.encodeParts || {}) };
+    const parts = { factoryCode: '', material: '', model: '', color: '', imageFileName: '', giftMaterial: '', shippingTemplate: '', ...(row.encodeParts || {}) };
     if (!parts.material || !parts.model) {
       message.warning('请先完成材质和工厂机型的确认，再维护兼容机型');
       return;
     }
     try {
       setEncoding(true);
-      const result = await api.updateEncode(row._id, parts, true);
+      const result = await api.updateEncode(row._id, parts, true, row.subItemId);
       applyEncodeResult(row._id, result);
       const learned = result.compatibilityLearning;
       message.success(learned?.added ? `已将「${learned.originalModel}」写入 ${learned.added} 条产品规格的兼容机型` : learned?.reason || '兼容机型已存在，无需重复维护');
@@ -764,14 +830,18 @@ export default function Orders() {
 
   const detailEncodeOptions = (key: string) => {
     if (key === 'material') return quickEncodeOptions.materials.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }));
+    if (key === 'giftMaterial') return quickEncodeOptions.gifts.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }));
     if (key === 'model') return [...new Set(quickEncodeOptions.specs.map((item) => item.model).filter(Boolean))].map((item) => ({ value: item, label: item }));
     if (key === 'color') return [...new Set(quickEncodeOptions.specs.map((item) => item.color).filter(Boolean))].map((item) => ({ value: item, label: item }));
     return uniqueShippingTemplateOptions(quickEncodeOptions.templates);
   };
 
-  const patchImageMatch = (orderId: string, patch: Record<string, any>) => {
-    setRows((current) => current.map((row) => row._id === orderId ? { ...row, ...patch } : row));
-    setDetail((current) => current && current._id === orderId ? { ...current, ...patch } : current);
+  const patchImageMatch = (orderId: string, patch: Record<string, any>, itemId?: string) => {
+    const apply = (row: OrderRow) => itemId
+      ? { ...row, items: row.items.map((item: any) => String(item?.itemId || '') === itemId ? { ...item, ...patch } : item) }
+      : { ...row, ...patch };
+    setRows((current) => current.map((row) => row._id === orderId ? apply(row) : row));
+    setDetail((current) => current && current._id === orderId ? apply(current) : current);
   };
 
   /** 订单页内嵌候选图选择：复用图片匹配页面已有的索引、候选与人工确认接口。 */
@@ -795,7 +865,7 @@ export default function Orders() {
       }
       // 已经有候选时直接展示，避免批量匹配后弹窗又为同一订单发一次 match-order。
       if (existingCandidates.length && !forceRematch) {
-        const response = await api.imageMatch.candidates(row._id).catch(() => null);
+        const response = await api.imageMatch.candidates(row._id, row.subItemId).catch(() => null);
         const candidates = normalizedMatchCandidates(response?.candidates || existingCandidates);
         const confirmed = response?.status === 'matched' || row.matchConfirmed;
         setImagePicker({
@@ -812,7 +882,7 @@ export default function Orders() {
         });
         return;
       }
-      const result = await api.imageMatch.matchOrder(row._id);
+      const result = await api.imageMatch.matchOrder(row._id, row.subItemId);
       // 浏览器兼容扫描的旧接口只返回 candidate；统一转为候选数组，避免有效候选被显示成“暂无候选”。
       const candidates = normalizedMatchCandidates(result?.candidates?.length ? result.candidates : (result?.candidate ? [result.candidate] : []));
       const confirmedImage = result?.matched ? result?.candidate?.relPath || null : null;
@@ -823,10 +893,10 @@ export default function Orders() {
         matchSimilarity: similarity,
         matchConfirmed: !!result?.matched,
         matchCandidates: candidates,
-      });
+      }, row.subItemId);
       // 自动命中也必须重新生成编码，否则图片已确认但“图片段”仍会是空值。
       if (result?.matched) {
-        const encodeResult = await api.autoEncode(row._id).catch(() => null);
+        const encodeResult = await api.autoEncode(row._id, row.subItemId).catch(() => null);
         if (encodeResult) applyEncodeResult(row._id, encodeResult);
       }
       setImagePicker({ open: true, loading: false, row: { ...row, matchCandidates: candidates, matchImage: confirmedImage, matchSimilarity: similarity, matchConfirmed: !!result?.matched }, candidates });
@@ -943,8 +1013,8 @@ export default function Orders() {
     if (!row) return;
     try {
       setImagePicker((current) => ({ ...current, loading: true }));
-      await api.imageMatch.undo(row._id);
-      const encodeResult = await api.autoEncode(row._id).catch(() => null);
+      await api.imageMatch.undo(row._id, row.subItemId);
+      const encodeResult = await api.autoEncode(row._id, row.subItemId).catch(() => null);
       const patch = {
         matchStatus: 'review',
         matchImage: null,
@@ -952,7 +1022,7 @@ export default function Orders() {
         matchConfirmed: false,
         matchCandidates: row.matchCandidates || [],
       };
-      patchImageMatch(row._id, patch);
+      patchImageMatch(row._id, patch, row.subItemId);
       if (encodeResult) applyEncodeResult(row._id, encodeResult);
       setImagePicker((current) => current.row?._id === row._id ? { ...current, loading: false, row: { ...current.row, ...patch } } : current);
       message.success('已撤回图片确认，可重新选择候选');
@@ -979,9 +1049,9 @@ export default function Orders() {
     if (!row || !candidate?.relPath) return;
     try {
       setImagePicker((current) => ({ ...current, loading: true }));
-      await api.imageMatch.confirm(row._id, candidate.relPath);
-      const encodeResult = await api.autoEncode(row._id).catch(() => null);
-      patchImageMatch(row._id, { matchStatus: 'matched', matchImage: candidate.relPath, matchSimilarity: candidate.score ?? candidate.similarity ?? null, matchConfirmed: true });
+      await api.imageMatch.confirm(row._id, candidate.relPath, row.subItemId);
+      const encodeResult = await api.autoEncode(row._id, row.subItemId).catch(() => null);
+      patchImageMatch(row._id, { matchStatus: 'matched', matchImage: candidate.relPath, matchSimilarity: candidate.score ?? candidate.similarity ?? null, matchConfirmed: true }, row.subItemId);
       if (encodeResult) applyEncodeResult(row._id, encodeResult);
       message.success('已确认图片匹配并更新编码');
       setImagePicker({ open: false, loading: false, row: null, candidates: [] });
@@ -1018,18 +1088,20 @@ export default function Orders() {
   const confirmBatchImageCandidate = async (row: OrderRow, candidate: any) => {
     if (!candidate?.relPath || batchConfirmingId) return;
     try {
-      setBatchConfirmingId(row._id);
-      await api.imageMatch.confirm(row._id, candidate.relPath);
-      const encodeResult = await api.autoEncode(row._id).catch(() => null);
+      const reviewKey = `${row._id}:${row.subItemId || ''}`;
+      setBatchConfirmingId(reviewKey);
+      await api.imageMatch.confirm(row._id, candidate.relPath, row.subItemId);
+      const encodeResult = await api.autoEncode(row._id, row.subItemId).catch(() => null);
+      // 批量候选总览确认后，立即同步当前子单的图片状态；否则编码已更新但悬浮预览仍会误判为“未确认”。
       patchImageMatch(row._id, {
         matchStatus: 'matched',
         matchImage: candidate.relPath,
         matchSimilarity: candidate.score ?? candidate.similarity ?? null,
         matchConfirmed: true,
-      });
+      }, row.subItemId);
       if (encodeResult) applyEncodeResult(row._id, encodeResult);
       setBatchImageReview((current) => {
-        const remaining = current.rows.filter((item) => item._id !== row._id);
+        const remaining = current.rows.filter((item) => `${item._id}:${item.subItemId || ''}` !== reviewKey);
         return { open: remaining.length > 0, rows: remaining };
       });
       message.success(`已确认订单 ${row.norm?.orderNo || row.orderNo || ''} 的匹配图片`);
@@ -1042,7 +1114,8 @@ export default function Orders() {
 
   const renderInlineEncodePart = (row: OrderRow, key: string, label: string) => {
     const value = row.encodeParts?.[key as keyof NonNullable<OrderRow['encodeParts']>] || '';
-    const editing = inlineEncodeEdit?.orderId === row._id && inlineEncodeEdit.key === key;
+    const pendingMaterialReview = key === 'material' && hasPendingMaterialLengthReview(row);
+    const editing = inlineEncodeEdit?.orderId === row._id && inlineEncodeEdit.itemId === row.subItemId && inlineEncodeEdit.key === key;
     if (!editing) {
       const tooltipContent = key === 'imageFileName'
         ? (
@@ -1073,7 +1146,7 @@ export default function Orders() {
             placeholder={`点击选择${label}`}
             aria-label={`修改${label}`}
             suffix={<DownOutlined style={{ color: '#8c8c8c', fontSize: 10 }} />}
-            style={{ cursor: 'pointer', width: '100%', background: value ? '#f0f7ff' : '#fff', borderColor: value ? '#91caff' : undefined }}
+            style={{ cursor: 'pointer', width: '100%', background: value ? '#f0f7ff' : '#fff', borderColor: pendingMaterialReview ? '#faad14' : (value ? '#91caff' : undefined) }}
             onClick={() => key === 'imageFileName' ? openImagePicker(row) : openInlineEncodeEdit(row, key)}
           />
         </Tooltip>
@@ -1096,7 +1169,9 @@ export default function Orders() {
 
     const options = key === 'material'
       ? quickEncodeOptions.materials.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }))
-      : key === 'model'
+      : key === 'giftMaterial'
+        ? quickEncodeOptions.gifts.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }))
+        : key === 'model'
         ? [...new Set(quickEncodeOptions.specs.map((item) => item.model).filter(Boolean))].map((item) => ({ value: item, label: item }))
         : key === 'color'
           ? [...new Set(quickEncodeOptions.specs.map((item) => item.color).filter(Boolean))].map((item) => ({ value: item, label: item }))
@@ -1163,12 +1238,33 @@ export default function Orders() {
       minWidth: 1310,
       gap: '12px 18px',
     };
-    const encodeField = (row: OrderRow, key: string, label: string) => (
-      <div style={{ display: 'grid', gridTemplateColumns: '50px minmax(0, 1fr)', alignItems: 'center', gap: 5 }}>
-        <span style={labelStyle}>{label}</span>
-        {renderInlineEncodePart(row, key, label)}
-      </div>
-    );
+    const encodeField = (row: OrderRow, key: string, label: string) => {
+      const pendingReview = key === 'material' && hasPendingMaterialLengthReview(row);
+      const ruleConflict = key === 'material' && row.encodeMatch?.ruleConflict;
+      return (
+        <div style={{ display: 'grid', gridTemplateColumns: '50px minmax(0, 1fr)', alignItems: 'center', gap: 5 }}>
+          <span style={labelStyle}>{label}</span>
+          <div style={{ minWidth: 0 }}>
+            {renderInlineEncodePart(row, key, label)}
+            {!pendingReview && ruleConflict && <Tooltip title="当前原始编码或规格与历史确认规则不同，系统未套用旧规则；请核对后重新确认。"><Tag color="red" style={{ marginTop: 3, marginInlineEnd: 0 }}>商品信息已变化</Tag></Tooltip>}
+          </div>
+        </div>
+      );
+    };
+    const appliedRuleStatus = (row: OrderRow) => row.encodeMatch?.ruleApplied
+      ? <Tag color="green" style={{ marginInlineEnd: 0 }}>已应用确认规则</Tag>
+      : null;
+    const cancelRuleAction = (row: OrderRow) => row.encodeMatch?.ruleApplied
+      ? <Popconfirm
+          title="取消当前商品 SKU 的确认规则？"
+          description="后续相同商品将重新走自动匹配，当前订单的编码不会被清空。"
+          okText="取消确认"
+          cancelText="保留"
+          onConfirm={() => cancelProductSkuRule(row)}
+        >
+          <Button size="small" type="link" danger loading={encoding}>取消确认</Button>
+        </Popconfirm>
+      : null;
     return [{
       title: (
         <div style={overviewGridStyle}>
@@ -1194,12 +1290,140 @@ export default function Orders() {
           : [raw.receiverProvince, raw.receiverCity, raw.receiverDistrict, raw.address, raw.addressTwo].map(rawText).filter(Boolean).join(' ');
         // 多鸿明确以 sendStatus 判定：0 = 已推送；汉森沿用推送标识字段。
         const pushed = isObrase ? String(raw.sendStatus ?? '') === '0' : Boolean(raw.pushId || raw.pushTime || raw.pushName);
+        const rawItems = isObrase
+          ? (Array.isArray(raw.orders) ? raw.orders : [])
+          : (Array.isArray(raw.goodsList) ? raw.goodsList : raw.items || []);
+        const hasMultipleItems = (row.items?.length || 0) > 1;
+        if (hasMultipleItems) {
+          const groupGridStyle = overviewGridStyle;
+          return (
+            <div style={{
+              ...groupGridStyle,
+              alignItems: 'stretch',
+              rowGap: 0,
+              padding: '8px 12px 10px',
+              background: '#fbfdff',
+              border: '1px solid #d6e4ff',
+              borderLeft: '3px solid #1677ff',
+              borderRadius: 8,
+            }}>
+              <div style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: 8, padding: '0 0 8px', borderBottom: '1px solid #d6e4ff' }}>
+                <Tag color="blue" style={{ marginInlineEnd: 0 }}>多件订单</Tag>
+                <Typography.Text strong>共 {row.items.length} 件</Typography.Text>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>勾选该订单将处理全部 {row.items.length} 个子单</Typography.Text>
+              </div>
+              {row.items.map((subItem: any, index: number) => {
+                const rawItem = rawItems[index] || {};
+                const subTitle = rawText(rawItem.tittle || rawItem.title || subItem.title);
+                const subImage = rawText(rawItem.picPath || rawItem.skuImage || subItem.image);
+                const subItemId = rawText(rawItem.oid || rawItem.id || rawItem.numIid || subItem.itemId);
+                const subSkuId = rawText(rawItem.skuId || rawItem.platformSkuId || subItem.skuId);
+                const subCode = rawText(rawItem.sourceOutSkuId || rawItem.outerIid || rawItem.outerSkuId || rawItem.outerId || subItem.skuCode);
+                const subSpec = rawText(rawItem.skuPropertiesName || rawItem.specification || subItem.sku);
+                const encodeRow: OrderRow = {
+                  ...row,
+                  subItemId: subItemId,
+                  encodeParts: subItem.encodeParts || (index === 0 ? row.encodeParts : {}),
+                  encode: subItem.encode ?? (index === 0 ? row.encode : null),
+                  encodeMatch: subItem.encodeMatch || (index === 0 ? row.encodeMatch : {}),
+                  matchImage: subItem.matchImage ?? (index === 0 ? row.matchImage : null),
+                  matchStatus: subItem.matchStatus || (index === 0 ? row.matchStatus : undefined),
+                  matchConfirmed: subItem.matchConfirmed ?? (index === 0 ? row.matchConfirmed : false),
+                };
+                const currentWorkflow = row.workflowStatus || 'pending_review';
+                const canMoveToDesign = currentWorkflow === 'pending_review';
+                return (
+                  <Fragment key={`${subItem.itemId || subItem.skuId || index}`}>
+                    <div style={{ gridColumn: 1, gridRow: index + 2, display: 'flex', gap: 10, minWidth: 0, padding: '12px 0', borderTop: index ? '1px solid #dfe7f3' : undefined }}>
+                      {subImage ? <Image src={imgProxy(subImage)} fallback={subImage} width={96} height={84} wrapperStyle={{ width: 96, height: 84, flex: '0 0 96px', display: 'block', background: '#fafafa' }} style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }} /> : <div style={{ width: 96, height: 84, display: 'grid', placeItems: 'center', background: '#fafafa', color: '#999', flex: '0 0 96px' }}>无图</div>}
+                      <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <Tag color="default" style={{ width: 'fit-content', marginInlineEnd: 0 }}>子单 {index + 1} / {row.items.length}</Tag>
+                        {hasPendingMaterialLengthReview(encodeRow) && <Tag color="orange" style={{ width: 'fit-content', marginInlineEnd: 0 }}>自动编码长度不一致</Tag>}
+                        <Typography.Text strong ellipsis={{ tooltip: subTitle }}>{subTitle || '—'}</Typography.Text>
+                        <Typography.Text type="secondary" ellipsis>商品ID：{subItemId || '—'}</Typography.Text>
+                        <Typography.Text type="secondary" ellipsis>SKUID：{subSkuId || '—'}</Typography.Text>
+                      </div>
+                    </div>
+                    {index === 0 && <div style={{ ...sectionStyle, gridColumn: 2, gridRow: `2 / span ${row.items.length}`, justifyContent: 'center', alignSelf: 'stretch', padding: '12px 8px', margin: '8px 0 0', background: '#f5f9ff', borderRadius: 6 }}>
+                      <Typography.Text ellipsis>订单号：{rawText(raw.tid || raw.platformOid || row.norm?.orderNo || row.orderNo) || '—'}</Typography.Text>
+                      <Typography.Text type="secondary">付款：{formatOrderDate(rawItem.payTime || raw.payTime || row.norm?.payTime)}</Typography.Text>
+                      <Typography.Text type="secondary">承诺：{formatOrderDate(isObrase ? raw.buyerEmail : raw.promiseDeliveryTime)}</Typography.Text>
+                    </div>}
+                    <div style={{ ...sectionStyle, gridColumn: 3, gridRow: index + 2, padding: '12px 0', borderTop: index ? '1px solid #dfe7f3' : undefined }}>
+                      <Typography.Text ellipsis>平台：{rawText(isObrase ? (raw.sourceType || row.norm?.channel) : (raw.platformType || row.norm?.channel)) || '—'}</Typography.Text>
+                      <Typography.Text ellipsis>店铺：{rawText(raw.shopName || raw.platformShopName || row.norm?.shop) || '—'}</Typography.Text>
+                      <Space size={4} wrap><Tag color={statusInfo.color}>{statusInfo.label}</Tag><Tag color={pushed ? 'green' : 'default'}>{pushed ? '已推送' : '未推送'}</Tag></Space>
+                    </div>
+                    <div style={{ gridColumn: 4, gridRow: index + 2, minWidth: 0, padding: '12px 0', borderTop: index ? '1px solid #dfe7f3' : undefined }}>
+                      <Typography.Text style={{ display: 'block', overflowWrap: 'anywhere' }}>编码：{subCode || '—'}</Typography.Text>
+                      <Typography.Text type="secondary" style={{ display: 'block', overflowWrap: 'anywhere' }}>规格：{formatSpecification(subSpec)}</Typography.Text>
+                    </div>
+                    <div style={{ ...sectionStyle, gridColumn: 5, gridRow: index + 2, padding: '12px 0', borderTop: index ? '1px solid #dfe7f3' : undefined }}>
+                      {row.source === 'obrase' && encodeField(encodeRow, 'factoryCode', '工厂')}
+                      {encodeField(encodeRow, 'material', '材质')}
+                      {encodeField(encodeRow, 'model', '机型')}
+                      {encodeField(encodeRow, 'color', '颜色')}
+                      {encodeField(encodeRow, 'imageFileName', '图片')}
+                      {(encodeRow.encodeMatch?.giftMatched?.sourceCode || encodeRow.encodeParts?.giftMaterial) && encodeField(encodeRow, 'giftMaterial', '赠品')}
+                    </div>
+                    {index === 0 && <div style={{ ...sectionStyle, gridColumn: 6, gridRow: `2 / span ${row.items.length}`, justifyContent: 'center', alignSelf: 'stretch', padding: '12px 8px', margin: '8px 0 0', background: '#f5f9ff', borderRadius: 6 }}>
+                      <Typography.Text ellipsis>地址：{address || '—'}</Typography.Text>
+                      <Typography.Text>姓名：{rawText(isObrase ? (raw.receiverName || row.norm?.buyerName) : (raw.consigneeName || row.norm?.buyerName)) || '—'}</Typography.Text>
+                      <Typography.Text>电话：{rawText(isObrase ? (raw.receiverMobile || row.norm?.phone) : (raw.phone || row.norm?.phone)) || '—'}</Typography.Text>
+                      <Typography.Text ellipsis>买家昵称：{rawText(isObrase ? (raw.buyerNick || row.norm?.buyerNick) : (raw.openBuyerNick || row.norm?.buyerNick)) || '—'}</Typography.Text>
+                    </div>}
+                    {index === 0 && <div style={{ ...sectionStyle, gridColumn: 7, gridRow: `2 / span ${row.items.length}`, justifyContent: 'center', alignSelf: 'stretch', padding: '12px 8px', margin: '8px 0 0', background: '#f5f9ff', borderRadius: 6 }}>
+                      <Input readOnly size="small" value={factory.code || factory.name ? `${factory.code || '—'} - ${factory.name || factory.siteName}` : ''} placeholder="未匹配到目标工厂" style={{ background: '#f0f7ff', borderColor: '#91caff' }} />
+                      <Typography.Text type="secondary">快递：{rawText(row.encodeParts?.shippingTemplate) || '待匹配'}</Typography.Text>
+                      <Typography.Text type="secondary" ellipsis>收货国家：{rawText(raw.receiverCountry || row.norm?.country || raw.idCard) || '—'}</Typography.Text>
+                    </div>}
+                    <div style={{ ...sectionStyle, gridColumn: 8, gridRow: index + 2, padding: '12px 0', borderTop: index ? '1px solid #dfe7f3' : undefined }}>
+                      <Select
+                        size="small"
+                        value={canMoveToDesign ? undefined : currentWorkflow}
+                        placeholder={canMoveToDesign ? (WORKFLOW_LABELS[currentWorkflow] || currentWorkflow) : undefined}
+                        disabled={!canMoveToDesign}
+                        onChange={(to: string) => {
+                          if (to !== currentWorkflow) void doTransition(row, to);
+                        }}
+                        options={canMoveToDesign
+                          ? [{ value: 'pending_design', label: WORKFLOW_LABELS.pending_design }]
+                          : [{ value: currentWorkflow, label: WORKFLOW_LABELS[currentWorkflow] || currentWorkflow }]}
+                      />
+                      {appliedRuleStatus(encodeRow)}
+                      <Space size={2} wrap>
+                        <Popconfirm title="将订单原始机型写入当前工厂机型的兼容机型？" okText="确认维护" cancelText="取消" onConfirm={() => learnCompatibleModelForRow(encodeRow)}>
+                          <Button size="small" type="link" disabled={!encodeRow.encodeParts?.material || !encodeRow.encodeParts?.model}>维护兼容</Button>
+                        </Popconfirm>
+                        <Button size="small" type="link" onClick={() => openDetail(row)}>详情</Button>
+                        {cancelRuleAction(encodeRow)}
+                      </Space>
+                    </div>
+                  </Fragment>
+                );
+              })}
+            </div>
+          );
+        }
         const title = rawText(item.tittle || item.title || row.items?.[0]?.title);
         const itemId = rawText(isObrase ? (item.numIid || row.items?.[0]?.itemId) : (item.id || row.items?.[0]?.itemId));
         const skuId = rawText(isObrase ? (item.skuId || row.items?.[0]?.skuId) : (item.platformSkuId || row.items?.[0]?.skuId));
         const outerId = rawText(isObrase ? (item.sourceOutSkuId || item.outerIid || item.outerSkuId || row.items?.[0]?.skuCode) : (item.outerId || row.items?.[0]?.skuCode));
         const specification = rawText(isObrase ? (item.skuPropertiesName || row.items?.[0]?.sku) : (item.specification || row.items?.[0]?.sku));
         const image = rawText(isObrase ? (item.picPath || row.items?.[0]?.image) : (item.skuImage || row.items?.[0]?.image));
+        // 新处理结果存到子单；主订单旧字段只在历史订单尚未迁移时兜底读取。
+        const encodeRow: OrderRow = row.items?.[0]?.itemId
+          ? {
+            ...row,
+            subItemId: String(row.items[0].itemId),
+            encode: row.items[0].encode ?? row.encode,
+            encodeParts: row.items[0].encodeParts || row.encodeParts,
+            encodeMatch: row.items[0].encodeMatch || row.encodeMatch,
+            matchImage: row.items[0].matchImage ?? row.matchImage,
+            matchStatus: row.items[0].matchStatus || row.matchStatus,
+            matchConfirmed: row.items[0].matchConfirmed ?? row.matchConfirmed,
+          }
+          : row;
         const currentWorkflow = row.workflowStatus || 'pending_review';
         const canMoveToDesign = currentWorkflow === 'pending_review';
         return (
@@ -1218,6 +1442,7 @@ export default function Orders() {
                   />
                 ) : <div style={{ width: 96, height: 84, background: '#fafafa', color: '#999', display: 'grid', placeItems: 'center', flex: '0 0 96px' }}>无图</div>}
                 <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  {hasPendingMaterialLengthReview(encodeRow) && <Tag color="orange" style={{ width: 'fit-content', marginInlineEnd: 0 }}>自动编码长度不一致</Tag>}
                   <Typography.Text ellipsis={{ tooltip: title }} strong>{title || '—'}</Typography.Text>
                   <Typography.Text type="secondary" ellipsis>商品ID：{itemId || '—'}</Typography.Text>
                   <Typography.Text type="secondary" ellipsis>SKUID：{skuId || '—'}</Typography.Text>
@@ -1243,11 +1468,12 @@ export default function Orders() {
             </div>
 
             <div style={sectionStyle}>
-              {row.source === 'obrase' && encodeField(row, 'factoryCode', '工厂')}
-              {encodeField(row, 'material', '材质')}
-              {encodeField(row, 'model', '机型')}
-              {encodeField(row, 'color', '颜色')}
-              {encodeField(row, 'imageFileName', '图片')}
+              {row.source === 'obrase' && encodeField(encodeRow, 'factoryCode', '工厂')}
+              {encodeField(encodeRow, 'material', '材质')}
+              {encodeField(encodeRow, 'model', '机型')}
+              {encodeField(encodeRow, 'color', '颜色')}
+              {encodeField(encodeRow, 'imageFileName', '图片')}
+              {(encodeRow.encodeMatch?.giftMatched?.sourceCode || encodeRow.encodeParts?.giftMaterial) && encodeField(encodeRow, 'giftMaterial', '赠品')}
             </div>
 
             <div style={sectionStyle}>
@@ -1259,7 +1485,7 @@ export default function Orders() {
 
             <div style={sectionStyle}>
               <Input readOnly size="small" value={factory.code || factory.name ? `${factory.code || '—'} - ${factory.name || factory.siteName}` : ''} placeholder="未匹配到目标工厂" style={{ background: '#f0f7ff', borderColor: '#91caff' }} />
-              {encodeField(row, 'shippingTemplate', '快递')}
+              {encodeField(encodeRow, 'shippingTemplate', '快递')}
               <Typography.Text type="secondary" ellipsis>收货国家：{rawText(raw.receiverCountry || row.norm?.country || raw.idCard) || '—'}</Typography.Text>
             </div>
 
@@ -1276,11 +1502,13 @@ export default function Orders() {
                   ? [{ value: 'pending_design', label: WORKFLOW_LABELS.pending_design }]
                   : [{ value: currentWorkflow, label: WORKFLOW_LABELS[currentWorkflow] || currentWorkflow }]}
               />
+              {appliedRuleStatus(encodeRow)}
               <Space size={2} wrap>
-                <Popconfirm title="将订单原始机型写入当前工厂机型的兼容机型？" okText="确认维护" cancelText="取消" onConfirm={() => learnCompatibleModelForRow(row)}>
-                  <Button size="small" type="link" disabled={!row.encodeParts?.material || !row.encodeParts?.model}>维护兼容</Button>
+                <Popconfirm title="将订单原始机型写入当前工厂机型的兼容机型？" okText="确认维护" cancelText="取消" onConfirm={() => learnCompatibleModelForRow(encodeRow)}>
+                  <Button size="small" type="link" disabled={!encodeRow.encodeParts?.material || !encodeRow.encodeParts?.model}>维护兼容</Button>
                 </Popconfirm>
                 <Button size="small" type="link" onClick={() => openDetail(row)}>详情</Button>
+                {cancelRuleAction(encodeRow)}
               </Space>
             </div>
           </div>
@@ -1459,6 +1687,17 @@ export default function Orders() {
         >
           <Button type="primary" loading={batchEncoding} disabled={!selectedOrderIds.length}>
             批量自动匹配（{selectedOrderIds.length}）
+          </Button>
+        </Popconfirm>
+        <Popconfirm
+          title="确认并记住当前编码结果？"
+          description={`将为已勾选的 ${selectedOrderIds.length} 条订单下的每个子单保存商品 SKU 编码规则；后续相同商品会自动复用。`}
+          okText="确认并记住"
+          cancelText="取消"
+          onConfirm={batchConfirmAndRememberProductRules}
+        >
+          <Button loading={batchRuleConfirming} disabled={!selectedOrderIds.length}>
+            确认并记住（{selectedOrderIds.length}）
           </Button>
         </Popconfirm>
       </Space>
@@ -1669,17 +1908,17 @@ export default function Orders() {
       </Drawer>
 
       <Modal
-        title="编辑五段编码"
+        title={quickEncodeForRule ? '修改已确认商品规则' : '编辑五段编码'}
         open={!!quickEncodeRow}
-        onCancel={() => setQuickEncodeRow(null)}
+        onCancel={() => { setQuickEncodeRow(null); setQuickEncodeForRule(false); }}
         onOk={saveQuickEncode}
         confirmLoading={encoding}
-        okText="保存"
+        okText={quickEncodeForRule ? '保存并更新规则' : '保存'}
         width={640}
         destroyOnClose
       >
         <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
-          输入关键字即可在主数据中模糊筛选；机型与颜色范围会优先限定在该订单匹配的工厂。
+          {quickEncodeForRule ? '保存后会覆盖该商品 SKU 的确认规则，后续相同商品将使用新的结果。' : '输入关键字即可在主数据中模糊筛选；机型与颜色范围会优先限定在该订单匹配的工厂。'}
         </Typography.Paragraph>
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <label>
@@ -1733,6 +1972,20 @@ export default function Orders() {
               style={{ marginTop: 6 }}
             />
           </label>
+          {(quickEncodeRow?.encodeMatch?.giftMatched?.sourceCode || quickEncodeParts.giftMaterial) && <label>
+            <Typography.Text strong>赠品材质（与图片名以 ★ 合并）</Typography.Text>
+            <Select
+              showSearch
+              allowClear
+              loading={quickOptionsLoading}
+              placeholder="搜索赠品材质名称或编码"
+              value={quickEncodeParts.giftMaterial || undefined}
+              onChange={(value) => setQuickEncodeParts((parts) => ({ ...parts, giftMaterial: value || '' }))}
+              options={quickEncodeOptions.gifts.filter((item) => item.enabled !== false).map((item) => ({ value: item.name, label: `${item.code} · ${item.name}` }))}
+              filterOption={fuzzyOptionFilter}
+              style={{ width: '100%', marginTop: 6 }}
+            />
+          </label>}
           <label>
             <Typography.Text strong>第五段 · 面单模板</Typography.Text>
             <Select
@@ -1758,24 +2011,26 @@ export default function Orders() {
         footer={<Button onClick={() => setBatchImageReview((current) => ({ ...current, open: false }))}>稍后处理</Button>}
       >
         <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-          每一行是一条待确认订单。直接点击正确候选的“确认”即可，其他订单会继续保留在当前总览中，不需要等待逐条弹窗。
+          每一行是一件待确认商品。直接点击正确候选的“确认”即可，其他子单会继续保留在当前总览中，不需要等待逐条弹窗。
         </Typography.Paragraph>
         <div style={{ maxHeight: '68vh', overflowY: 'auto', paddingRight: 8 }}>
           {batchImageReview.rows.map((row) => {
             const candidates = row.matchCandidates || [];
             const orderNo = row.norm?.orderNo || row.orderNo || '—';
+            const reviewItem = row.items?.find((item: any) => String(item?.itemId || '') === String(row.subItemId || '')) || row.items?.[0];
+            const reviewKey = `${row._id}:${row.subItemId || ''}`;
             return (
-              <div key={row._id} style={{ display: 'grid', gridTemplateColumns: '112px minmax(0, 1fr)', gap: 12, padding: '12px 0', borderBottom: '1px solid #f0f0f0' }}>
+              <div key={reviewKey} style={{ display: 'grid', gridTemplateColumns: '112px minmax(0, 1fr)', gap: 12, padding: '12px 0', borderBottom: '1px solid #f0f0f0' }}>
                 <div>
                   <Image
-                    src={row.items?.[0]?.image ? imgProxy(row.items[0].image) : ''}
+                    src={reviewItem?.image ? imgProxy(reviewItem.image) : ''}
                     width={104}
                     height={104}
                     fallback=""
                     style={{ objectFit: 'contain', background: '#fafafa', border: '1px solid #f0f0f0' }}
                   />
-                  <Typography.Text ellipsis={{ tooltip: orderNo }} style={{ display: 'block', width: 104, fontSize: 12, marginTop: 4 }}>
-                    {orderNo}
+                  <Typography.Text ellipsis={{ tooltip: reviewItem?.title || orderNo }} style={{ display: 'block', width: 104, fontSize: 12, marginTop: 4 }}>
+                    {reviewItem?.title || orderNo}
                   </Typography.Text>
                 </div>
                 <div style={{ minWidth: 0 }}>
@@ -1793,8 +2048,8 @@ export default function Orders() {
                             type="primary"
                             size="small"
                             block
-                            loading={batchConfirmingId === row._id}
-                            disabled={!!batchConfirmingId && batchConfirmingId !== row._id}
+                            loading={batchConfirmingId === reviewKey}
+                            disabled={!!batchConfirmingId && batchConfirmingId !== reviewKey}
                             onClick={() => confirmBatchImageCandidate(row, candidate)}
                           >
                             确认
@@ -1949,6 +2204,7 @@ export default function Orders() {
                   ['model', detail.source === 'obrase' ? '第三段 · 工厂机型' : '第二段 · 工厂机型'],
                   ['color', detail.source === 'obrase' ? '第四段 · 颜色' : '第三段 · 颜色'],
                   ['imageFileName', detail.source === 'obrase' ? '第五段 · 匹配图片文件名' : '第四段 · 匹配图片文件名'],
+                  ...((detail.encodeMatch?.giftMatched?.sourceCode || encodeParts.giftMaterial) ? [['giftMaterial', '赠品材质（与图片名以 ★ 合并）']] : []),
                   ['shippingTemplate', '面单模板（独立列）'],
                 ].map(([key, label]) => (
                   <Space key={key} style={{ width: '100%' }}>

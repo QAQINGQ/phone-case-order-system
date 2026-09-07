@@ -103,8 +103,8 @@ export class ImageMatchController {
 
   /** 按订单匹配并保存结果 */
   @Post('match-order')
-  matchOrder(@Body('orderId') orderId: string) {
-    return this.service.matchOrder(orderId);
+  matchOrder(@Body('orderId') orderId: string, @Body('itemId') itemId?: string) {
+    return this.service.matchOrder(orderId, String(itemId || '').trim() || undefined);
   }
 
   /** 当前页订单批量匹配：浏览器只发一次请求，服务端以受控并发完成图片检索。 */
@@ -115,14 +115,14 @@ export class ImageMatchController {
 
   /** 查看订单 Top 候选，供人工二次确认 */
   @Get('candidates/:orderId')
-  candidates(@Param('orderId') orderId: string) {
-    return this.service.candidates(orderId);
+  candidates(@Param('orderId') orderId: string, @Query('itemId') itemId?: string) {
+    return this.service.candidates(orderId, String(itemId || '').trim() || undefined);
   }
 
   /** 人工确认某个候选为正确匹配 */
   @Post('confirm')
-  confirm(@Body('orderId') orderId: string, @Body('relPath') relPath: string) {
-    return this.service.confirmCandidate(orderId, relPath);
+  confirm(@Body('orderId') orderId: string, @Body('relPath') relPath: string, @Body('itemId') itemId?: string) {
+    return this.service.confirmCandidate(orderId, relPath, String(itemId || '').trim() || undefined);
   }
 
   /** 人工标记当前候选错误 */
@@ -139,7 +139,7 @@ export class ImageMatchController {
 
   /** 撤回确认：已匹配 → 回到待确认 */
   @Post('undo')
-  undo(@Body('orderId') orderId: string) {
-    return this.service.undoConfirm(orderId);
+  undo(@Body('orderId') orderId: string, @Body('itemId') itemId?: string) {
+    return this.service.undoConfirm(orderId, String(itemId || '').trim() || undefined);
   }
 }

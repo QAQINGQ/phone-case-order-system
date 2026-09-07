@@ -7,6 +7,7 @@ import { APP_GUARD } from '@nestjs/core';
 
 import { resolveMongoUri } from './common/mongo-uri';
 import { Order, OrderSchema } from './orders/schemas/order.schema';
+import { ProductSkuEncodingRule, ProductSkuEncodingRuleSchema } from './orders/schemas/product-sku-encoding-rule.schema';
 import { Source, SourceSchema } from './sources/source.schema';
 import {
   SalesSite,
@@ -25,6 +26,7 @@ import {
   ShippingTemplateRuleSchema,
 } from './master/master.schemas';
 import { OrdersController } from './orders/orders.controller';
+import { ProductSkuEncodingRulesController } from './orders/product-sku-encoding-rules.controller';
 import { OrdersService } from './orders/orders.service';
 import { SourcesController } from './sources/sources.controller';
 import {
@@ -52,6 +54,7 @@ import { ImageMatchModule } from './image-match/image-match.module';
     }),
     MongooseModule.forFeature([
       { name: Order.name, schema: OrderSchema },
+      { name: ProductSkuEncodingRule.name, schema: ProductSkuEncodingRuleSchema },
       { name: Source.name, schema: SourceSchema },
       { name: SalesSite.name, schema: SalesSiteSchema },
       { name: Factory.name, schema: FactorySchema },
@@ -66,6 +69,7 @@ import { ImageMatchModule } from './image-match/image-match.module';
   ],
   controllers: [
     OrdersController,
+    ProductSkuEncodingRulesController,
     SourcesController,
     AuthController,
     SalesSitesController,

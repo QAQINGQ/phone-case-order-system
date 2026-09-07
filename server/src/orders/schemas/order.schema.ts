@@ -192,6 +192,7 @@ export const OrderSchema = SchemaFactory.createForClass(Order);
 OrderSchema.index({ source: 1, dedupKey: 1 }, { unique: true });
 OrderSchema.index({ source: 1, lastSeenAt: -1 });
 OrderSchema.index({ source: 1, orderTime: -1 });
+OrderSchema.index({ 'norm.payTime': -1 });
 OrderSchema.index({ 'norm.status': 1 });
 OrderSchema.index({ 'norm.country': 1 });
 OrderSchema.index({ 'norm.trackingNo': 1 });

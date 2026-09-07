@@ -71,7 +71,7 @@ export interface OrderRow {
   isFirstOrder?: boolean;
   encode?: string | null;
   encodeStatus?: string;
-  encodeParts?: { factoryCode?: string; material?: string; model?: string; color?: string; imageFileName?: string; shippingTemplate?: string };
+  encodeParts?: { factoryCode?: string; material?: string; model?: string; color?: string; imageFileName?: string; giftMaterial?: string; shippingTemplate?: string };
   encodeMatch?: Record<string, any>;
   matchImage?: string | null;
   matchStatus?: string;
@@ -89,6 +89,8 @@ export interface OrderRow {
   lastSeenAt: string;
   lastChangedAt?: string;
   updateCount: number;
+  /** 多件订单中当前正在展示的子单标识，仅用于前端编辑定位。 */
+  subItemId?: string;
 }
 
 export interface FieldInfo {
@@ -120,7 +122,7 @@ export interface FacetResp {
 /** 主数据通用 CRUD 工厂 */
 function crudApi(base: string) {
   return {
-    list: () => http.get(base).then((r) => r.data),
+    list: (params?: Record<string, unknown>) => http.get(base, { params }).then((r) => r.data),
     create: (body: any) => http.post(base, body).then((r) => r.data),
     update: (id: string, body: any) => http.put(`${base}/${id}`, body).then((r) => r.data),
     remove: (id: string) => http.delete(`${base}/${id}`).then((r) => r.data),
@@ -162,13 +164,22 @@ export const api = {
   transition: (id: string, to: string) =>
     http.post(`/api/orders/${id}/transition`, { to }).then((r) => r.data),
 
-  autoEncode: (id: string) => http.post(`/api/orders/${id}/encode/auto`).then((r) => r.data),
+  autoEncode: (id: string, itemId?: string) => http.post(`/api/orders/${id}/encode/auto`, { itemId }).then((r) => r.data),
 
   batchAutoEncode: (query: Record<string, unknown>) =>
     http.post('/api/orders/encode/auto/batch', query, { timeout: 10 * 60_000 }).then((r) => r.data),
 
-  updateEncode: (id: string, parts: Record<string, string>, learnCompatibleModel = false) =>
-    http.put(`/api/orders/${id}/encode`, { parts, learnCompatibleModel }).then((r) => r.data),
+  updateEncode: (id: string, parts: Record<string, string>, learnCompatibleModel = false, itemId?: string) =>
+    http.put(`/api/orders/${id}/encode`, { parts, learnCompatibleModel, itemId }).then((r) => r.data),
+
+  confirmProductSkuEncodingRule: (id: string, itemId?: string) =>
+    http.post(`/api/orders/${id}/encode/confirm-rule`, { itemId }).then((r) => r.data),
+
+  removeProductSkuEncodingRule: (id: string, itemId?: string) =>
+    http.delete(`/api/orders/${id}/encode/confirm-rule`, { data: { itemId } }).then((r) => r.data),
+
+  batchConfirmProductSkuEncodingRules: (ids: string[]) =>
+    http.post('/api/orders/encode/confirm-rule/batch', { ids }).then((r) => r.data),
 
   exportUrl: (source?: string) => {
     const base = getApiBase();
@@ -224,6 +235,7 @@ export const api = {
       anchor.remove();
     },
     shippingTemplateRules: crudApi('/api/shipping-template-rules'),
+    productSkuEncodingRules: crudApi('/api/product-sku-encoding-rules'),
     importShippingTemplateRules: (fileName: string, base64: string) =>
       http.post('/api/shipping-template-rules/import', { fileName, base64 }, { timeout: 10 * 60_000 }).then((r) => r.data),
     downloadShippingTemplateImportTemplate: async () => {
@@ -241,8 +253,8 @@ export const api = {
       http.get('/api/shipping-template-rules/name-similarity', { params: { name, excludeId } }).then((r) => r.data),
     materialCodePreview: (name: string) =>
       http.get('/api/materials/code-preview', { params: { name } }).then((r) => r.data),
-    importMaterials: (fileName: string, base64: string) =>
-      http.post('/api/materials/import', { fileName, base64 }, { timeout: 10 * 60_000 }).then((r) => r.data),
+    importMaterials: (fileName: string, base64: string, type: 'material' | 'gift' = 'material') =>
+      http.post('/api/materials/import', { fileName, base64, type }, { timeout: 10 * 60_000 }).then((r) => r.data),
     downloadMaterialImportTemplate: async () => {
       const anchor = document.createElement('a');
       const base = import.meta.env.BASE_URL || '/';
@@ -299,14 +311,14 @@ export const api = {
     stats: () => http.get('/api/image-match/stats').then((r) => r.data),
     clearIndex: () => http.delete('/api/image-match/index').then((r) => r.data),
     matchUrl: (url: string) => http.post('/api/image-match/match-url', { url }).then((r) => r.data),
-    matchOrder: (orderId: string) =>
-      http.post('/api/image-match/match-order', { orderId }, { timeout: 60_000 }).then((r) => r.data),
+    matchOrder: (orderId: string, itemId?: string) =>
+      http.post('/api/image-match/match-order', { orderId, itemId }, { timeout: 60_000 }).then((r) => r.data),
     matchOrders: (orderIds: string[]) =>
       http.post('/api/image-match/match-orders', { orderIds }, { timeout: 10 * 60_000 }).then((r) => r.data),
-    candidates: (orderId: string) => http.get(`/api/image-match/candidates/${orderId}`).then((r) => r.data),
-    confirm: (orderId: string, relPath: string) => http.post('/api/image-match/confirm', { orderId, relPath }).then((r) => r.data),
+    candidates: (orderId: string, itemId?: string) => http.get(`/api/image-match/candidates/${orderId}`, { params: { itemId } }).then((r) => r.data),
+    confirm: (orderId: string, relPath: string, itemId?: string) => http.post('/api/image-match/confirm', { orderId, relPath, itemId }).then((r) => r.data),
     reject: (orderId: string) => http.post('/api/image-match/reject', { orderId }).then((r) => r.data),
     dismiss: (orderId: string) => http.post('/api/image-match/dismiss', { orderId }).then((r) => r.data),
-    undo: (orderId: string) => http.post('/api/image-match/undo', { orderId }).then((r) => r.data),
+    undo: (orderId: string, itemId?: string) => http.post('/api/image-match/undo', { orderId, itemId }).then((r) => r.data),
   },
 };

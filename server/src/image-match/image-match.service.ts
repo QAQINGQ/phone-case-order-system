@@ -809,13 +809,17 @@ export class ImageMatchService {
   }
 
   /** 根据订单 id 匹配并保存结果到订单 */
-  async matchOrder(orderId: string) {
+  async matchOrder(orderId: string, itemId?: string) {
     const order = await this.orderModel.findById(orderId);
     if (!order) throw new NotFoundException('订单不存在');
-    const url = order.items?.[0]?.image || null;
+    const item = itemId
+      ? (order.items || []).find((row: any) => String(row?.itemId || '') === itemId)
+      : order.items?.[0];
+    if (itemId && !item) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const url = item?.image || null;
     if (!url) {
-      await this.updateOrderMatch(orderId, { matchStatus: 'no_image', matchedAt: new Date() });
-      return { orderId, matched: false, reason: 'no_image' };
+      await this.updateOrderMatch(orderId, { matchStatus: 'no_image', matchedAt: new Date() }, itemId);
+      return { orderId, itemId, matched: false, reason: 'no_image' };
     }
     const cfg = await this.getConfig();
 
@@ -850,9 +854,10 @@ export class ImageMatchService {
         matchSource: query.embedding ? 'local_clip_multi_feature' : 'local_multi_feature',
         matchConfirmed: status === 'matched',
         matchedAt: new Date(),
-      });
+      }, itemId);
       return {
         orderId,
+        itemId,
         matched: status === 'matched',
         review: status === 'review',
         status,
@@ -877,9 +882,10 @@ export class ImageMatchService {
       matchSource: 'legacy_ahash',
       matchConfirmed: status === 'matched',
       matchedAt: new Date(),
-    });
+    }, itemId);
     return {
       orderId,
+      itemId,
       matched: status === 'matched',
       review: status === 'review',
       status,
@@ -901,30 +907,42 @@ export class ImageMatchService {
       .filter(Boolean))].slice(0, 100);
     if (!ids.length) throw new BadRequestException('请至少传入一条订单');
 
-    const results: any[] = new Array(ids.length);
+    const orders = await this.orderModel.find({ _id: { $in: ids } }, { _id: 1, items: 1 }).lean();
+    const taskGroups = orders.map((order: any) => {
+      const items = Array.isArray(order.items) && order.items.length ? order.items : [{}];
+      return {
+        orderId: String(order._id),
+        itemIds: items.map((item: any) => String(item?.itemId || '').trim() || undefined),
+      };
+    });
+    const results: any[] = [];
     let cursor = 0;
     const worker = async () => {
       while (true) {
         const index = cursor++;
-        if (index >= ids.length) return;
-        const orderId = ids[index];
-        try {
-          results[index] = await this.matchOrder(orderId);
-        } catch (error: any) {
-          results[index] = {
-            orderId,
-            matched: false,
-            review: false,
-            status: 'failed',
-            error: error?.message || '图片匹配失败',
-          };
+        if (index >= taskGroups.length) return;
+        const { orderId, itemIds } = taskGroups[index];
+        // 同一主单的子单必须串行写入，避免并发覆盖 items 数组中的相邻匹配结果。
+        for (const itemId of itemIds) {
+          try {
+            results.push(await this.matchOrder(orderId, itemId));
+          } catch (error: any) {
+            results.push({
+              orderId,
+              itemId,
+              matched: false,
+              review: false,
+              status: 'failed',
+              error: error?.message || '图片匹配失败',
+            });
+          }
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(2, ids.length) }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(2, taskGroups.length) }, () => worker()));
 
     return {
-      total: ids.length,
+      total: results.length,
       matched: results.filter((item) => item?.matched).length,
       review: results.filter((item) => item?.review).length,
       failed: results.filter((item) => item?.status === 'failed').length,
@@ -932,41 +950,48 @@ export class ImageMatchService {
     };
   }
 
-  async candidates(orderId: string) {
+  async candidates(orderId: string, itemId?: string) {
     const order = await this.orderModel.findById(orderId).lean();
     if (!order) throw new NotFoundException('订单不存在');
+    const item = itemId ? (order.items || []).find((row: any) => String(row?.itemId || '') === itemId) : null;
+    if (itemId && !item) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const match = item || order;
     return {
       orderId,
-      status: order.matchStatus,
-      matchImage: order.matchImage,
-      matchSimilarity: order.matchSimilarity,
-      candidates: order.matchCandidates || [],
+      itemId,
+      status: match.matchStatus,
+      matchImage: match.matchImage,
+      matchSimilarity: match.matchSimilarity,
+      candidates: match.matchCandidates || [],
     };
   }
 
-  async confirmCandidate(orderId: string, relPath: string) {
+  async confirmCandidate(orderId: string, relPath: string, itemId?: string) {
     const cfg = await this.getConfig();
     const candidate = await this.indexModel.findOne({ galleryId: cfg.galleryId, relPath }).lean();
     if (!candidate) throw new NotFoundException('候选图片不存在');
     const order = await this.orderModel.findById(orderId).lean();
     if (!order) throw new NotFoundException('订单不存在');
-    const stored = (order.matchCandidates || []).find((item: any) => item.relPath === relPath);
+    const targetItem = itemId ? (order.items || []).find((item: any) => String(item?.itemId || '') === itemId) : null;
+    if (itemId && !targetItem) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const match = targetItem || order;
+    const stored = (match.matchCandidates || []).find((item: any) => item.relPath === relPath);
     // 数据闭环：确认时未选中的候选 = 难负样本，沉淀供后续 Siamese 微调
-    const negativeSamples = (order.matchCandidates || [])
+    const negativeSamples = (match.matchCandidates || [])
       .map((item: any) => item.relPath)
       .filter((p: string) => p && p !== relPath);
-    const prevNegatives = new Set(order.matchNegativeSamples || []);
+    const prevNegatives = new Set(match.matchNegativeSamples || []);
     for (const p of negativeSamples) prevNegatives.add(p);
     await this.updateOrderMatch(orderId, {
       matchStatus: 'matched',
       matchImage: relPath,
-      matchSimilarity: stored?.score ?? order.matchSimilarity ?? null,
+      matchSimilarity: stored?.score ?? match.matchSimilarity ?? null,
       matchConfirmed: true,
       matchConfirmedAt: new Date(),
       matchedAt: new Date(),
       matchNegativeSamples: [...prevNegatives],
-    });
-    return { ok: true, orderId, relPath };
+    }, itemId);
+    return { ok: true, orderId, itemId, relPath };
   }
 
   async rejectMatch(orderId: string) {
@@ -1004,9 +1029,11 @@ export class ImageMatchService {
   }
 
   /** 撤回确认：已匹配 → 回到待确认，保留候选数据，供重新选择 */
-  async undoConfirm(orderId: string) {
+  async undoConfirm(orderId: string, itemId?: string) {
     const order = await this.orderModel.findById(orderId).lean();
     if (!order) throw new NotFoundException('订单不存在');
+    const item = itemId ? (order.items || []).find((row: any) => String(row?.itemId || '') === itemId) : null;
+    if (itemId && !item) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
     await this.updateOrderMatch(orderId, {
       matchStatus: 'review',
       matchConfirmed: false,
@@ -1014,8 +1041,8 @@ export class ImageMatchService {
       matchSimilarity: null,
       matchConfirmedAt: null,
       matchedAt: new Date(),
-    });
-    return { ok: true, orderId, status: 'review' };
+    }, itemId);
+    return { ok: true, orderId, itemId, status: 'review' };
   }
 
   async resolveLocalImage(relPath: string) {
@@ -1040,7 +1067,16 @@ export class ImageMatchService {
     return { stream: createReadStream(absPath), contentType: contentTypeFor(absPath), size: stat.size };
   }
 
-  private async updateOrderMatch(orderId: string, patch: Record<string, any>) {
-    await this.orderModel.updateOne({ _id: orderId }, { $set: patch });
+  private async updateOrderMatch(orderId: string, patch: Record<string, any>, itemId?: string) {
+    if (!itemId) {
+      await this.orderModel.updateOne({ _id: orderId }, { $set: patch });
+      return;
+    }
+    const order = await this.orderModel.findById(orderId, { items: 1 }).lean();
+    const index = (order?.items || []).findIndex((item: any) => String(item?.itemId || '') === itemId);
+    if (index < 0) throw new NotFoundException('子单不存在或已更新，请刷新订单后重试');
+    const items = [...(order?.items || [])];
+    items[index] = { ...items[index], ...patch };
+    await this.orderModel.updateOne({ _id: orderId }, { $set: { items } });
   }
 }
